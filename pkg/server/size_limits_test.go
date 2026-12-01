@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"net"
@@ -126,4 +127,36 @@ func TestSMTPServerLimits(t *testing.T) {
 		require.Equal(t, smtpTimeout, s.ReadTimeout)
 		require.Equal(t, smtpTimeout, s.WriteTimeout)
 	}
+}
+
+// TestSMTPLineLimitAfterBDATChunk checks that a command line sent after a
+// non-final BDAT chunk is still bounded. go-smtp before v0.25.1 left the line
+// limit off after such a chunk (GO-2026-7029), so a client could make the
+// server buffer a line of any size.
+func TestSMTPLineLimitAfterBDATChunk(t *testing.T) {
+	srv, err := NewSMTPServer(&Options{
+		Domains:  []string{"example.com"},
+		ListenIP: "127.0.0.1",
+		Stats:    &Metrics{},
+	})
+	require.NoError(t, err)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() { _ = srv.smtpServer.Serve(ln) }()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	_, err = bufio.NewReader(conn).ReadString('\n') // banner
+	require.NoError(t, err)
+
+	require.Equal(t, "250", smtpCmdCode(t, conn, "EHLO client"))
+	require.Equal(t, "250", smtpCmdCode(t, conn, "MAIL FROM:<a@a.com>"))
+	require.Equal(t, "250", smtpCmdCode(t, conn, "RCPT TO:<b@example.com>"))
+	// smtpCmdCode appends CRLF, so the chunk is "X\r\n".
+	require.Equal(t, "250", smtpCmdCode(t, conn, "BDAT 3\r\nX"))
+	// Twice the default MaxLineLength of 2000 bytes: refused, not buffered.
+	require.Equal(t, "500", smtpCmdCode(t, conn, "NOOP "+strings.Repeat("a", 4000)))
 }
