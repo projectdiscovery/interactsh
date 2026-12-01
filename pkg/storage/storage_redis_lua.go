@@ -50,7 +50,8 @@ if eviction_ttl > 0 then
     for _, cid in ipairs(members) do
         local sk = seen_prefix .. cid
         local ls = tonumber(redis.call("GET", sk) or "0")
-        if ls > 0 and (now - ls) > eviction_ttl then
+        -- A missing last-seen key has expired: idle for the eviction TTL.
+        if ls == 0 or (now - ls) > eviction_ttl then
             redis.call("SREM", consumers_key, cid)
             redis.call("DEL", sk)
             redis.call("DEL", off_prefix .. cid)
@@ -116,7 +117,8 @@ if eviction_ttl > 0 then
     for _, cid in ipairs(members) do
         local sk = seen_prefix .. cid
         local ls = tonumber(redis.call("GET", sk) or "0")
-        if ls > 0 and (now - ls) > eviction_ttl then
+        -- A missing last-seen key has expired: idle for the eviction TTL.
+        if ls == 0 or (now - ls) > eviction_ttl then
             redis.call("SREM", consumers_key, cid)
             redis.call("DEL", sk)
             redis.call("DEL", off_prefix .. cid)
