@@ -77,6 +77,14 @@ func TestWriteResponseFromDynamicRequest(t *testing.T) {
 		resp := w.Result()
 		require.Equal(t, http.StatusNotFound, resp.StatusCode, "could not get correct result")
 	})
+	t.Run("invalid status", func(t *testing.T) {
+		for _, status := range []string{"abc", "0", "99", "1000", "-5"} {
+			req := httptest.NewRequest("GET", "http://example.com/?status="+status+"&body=ok", nil)
+			w := httptest.NewRecorder()
+			require.NotPanics(t, func() { writeResponseFromDynamicRequest(w, req) }, status)
+			require.Equal(t, http.StatusOK, w.Result().StatusCode, status)
+		}
+	})
 	t.Run("delay", func(t *testing.T) {
 		req := httptest.NewRequest("GET", "http://example.com/?delay=1", nil)
 		w := httptest.NewRecorder()
