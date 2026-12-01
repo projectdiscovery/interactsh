@@ -64,6 +64,7 @@ type Client struct {
 	pubKey                   *rsa.PublicKey
 	quitChan                 chan struct{}
 	quitKeepAliveChan        chan struct{}
+	quitKeepAliveOnce        sync.Once
 	disableHTTPFallback      bool
 	token                    string
 	correlationIdLength      int
@@ -642,7 +643,8 @@ func (c *Client) Close() error {
 		return errors.New("client is already closed")
 	}
 
-	close(c.quitKeepAliveChan)
+	// a failed deregister can be retried, so the channel is closed only once
+	c.quitKeepAliveOnce.Do(func() { close(c.quitKeepAliveChan) })
 
 	register := server.DeregisterRequest{
 		CorrelationID: c.correlationID,
