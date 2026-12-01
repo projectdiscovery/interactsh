@@ -15,6 +15,11 @@ type Options struct {
 	MaxSize               int
 	MaxSharedInteractions int
 	EvictionStrategy      EvictionStrategy
+	// MaxSessionSize caps the bytes of interaction data buffered for one
+	// correlation-id until it is polled. An interaction that would take the
+	// buffer past it is rejected with ErrSessionBufferFull. Zero or less
+	// means defaultMaxSessionSize.
+	MaxSessionSize int
 	// OnRemoval is called for each client session removed from cache
 	// (deregistration, TTL expiry, size eviction, or cache close).
 	OnRemoval func()
@@ -32,8 +37,11 @@ func (options *Options) UseDisk() bool {
 
 const defaultMaxSharedInteractions = 10000
 
+const defaultMaxSessionSize = 32 << 20
+
 var DefaultOptions = Options{
 	MaxSize:               2500000,
 	MaxSharedInteractions: defaultMaxSharedInteractions,
+	MaxSessionSize:        defaultMaxSessionSize,
 	EvictionStrategy:      EvictionStrategySliding,
 }

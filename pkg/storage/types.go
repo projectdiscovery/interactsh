@@ -31,6 +31,9 @@ type CorrelationData struct {
 	sync.Mutex
 	// data contains data for a correlation-id in AES encrypted json format.
 	Data []string `json:"data"`
+	// dataSize is the number of interaction bytes stored for the
+	// correlation-id since its last poll. Guarded by the embedded Mutex.
+	dataSize int
 	// secretkey is a secret key for original user verification
 	SecretKey string `json:"-"`
 	// AESKey is the AES encryption key in encrypted format.
