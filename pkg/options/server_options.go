@@ -63,6 +63,7 @@ type CLIServerOptions struct {
 	HeaderServer            string
 	DefaultHTTPResponseFile string
 	MaxBodySize             goflags.Size
+	MaxHTTPConnections      int
 	Upload                  bool
 	UploadDirectory         string
 	UploadMaxFileSize       goflags.Size

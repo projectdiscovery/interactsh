@@ -21,6 +21,22 @@ import (
 	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/interactsh/pkg/types"
 	stringsutil "github.com/projectdiscovery/utils/strings"
+	"golang.org/x/net/netutil"
+)
+
+const (
+	// httpReadHeaderTimeout limits how long a client may take to send the
+	// request headers. The TLS handshake has to finish within it too.
+	httpReadHeaderTimeout = 10 * time.Second
+	// httpReadTimeout limits how long reading a whole request may take.
+	httpReadTimeout = time.Minute
+	// httpWriteTimeout limits how long writing a response may take.
+	httpWriteTimeout = time.Minute
+	// httpIdleTimeout limits how long a keep-alive connection is kept idle.
+	httpIdleTimeout = time.Minute
+	// httpMaxHeaderBytes limits the size of the request line and headers. It
+	// also bounds the header list of an HTTP/2 request.
+	httpMaxHeaderBytes = 64 << 10
 )
 
 // HTTPServer is a http server instance that listens both
@@ -108,8 +124,26 @@ func NewHTTPServer(options *Options) (*HTTPServer, error) {
 	if server.options.EnableMetrics {
 		router.Handle("/metrics", server.corsMiddleware(server.authMiddleware(http.HandlerFunc(server.metricsHandler))))
 	}
-	server.tlsserver = http.Server{Addr: formatAddress(options.ListenIP, options.HttpsPort), Handler: router, ErrorLog: log.New(&noopLogger{}, "", 0)}
-	server.nontlsserver = http.Server{Addr: formatAddress(options.ListenIP, options.HttpPort), Handler: router, ErrorLog: log.New(&noopLogger{}, "", 0)}
+	server.tlsserver = http.Server{
+		Addr:              formatAddress(options.ListenIP, options.HttpsPort),
+		Handler:           router,
+		ErrorLog:          log.New(&noopLogger{}, "", 0),
+		ReadHeaderTimeout: httpReadHeaderTimeout,
+		ReadTimeout:       httpReadTimeout,
+		WriteTimeout:      httpWriteTimeout,
+		IdleTimeout:       httpIdleTimeout,
+		MaxHeaderBytes:    httpMaxHeaderBytes,
+	}
+	server.nontlsserver = http.Server{
+		Addr:              formatAddress(options.ListenIP, options.HttpPort),
+		Handler:           router,
+		ErrorLog:          log.New(&noopLogger{}, "", 0),
+		ReadHeaderTimeout: httpReadHeaderTimeout,
+		ReadTimeout:       httpReadTimeout,
+		WriteTimeout:      httpWriteTimeout,
+		IdleTimeout:       httpIdleTimeout,
+		MaxHeaderBytes:    httpMaxHeaderBytes,
+	}
 	return server, nil
 }
 
@@ -122,17 +156,33 @@ func (h *HTTPServer) ListenAndServe(tlsConfig *tls.Config, httpAlive, httpsAlive
 		h.tlsserver.TLSConfig = tlsConfig
 
 		httpsAlive <- true
-		if err := h.tlsserver.ListenAndServeTLS("", ""); err != nil {
+		if err := h.listenAndServe(&h.tlsserver, true); err != nil {
 			gologger.Error().Msgf("Could not serve http on tls: %s\n", err)
 			httpsAlive <- false
 		}
 	}()
 
 	httpAlive <- true
-	if err := h.nontlsserver.ListenAndServe(); err != nil {
+	if err := h.listenAndServe(&h.nontlsserver, false); err != nil {
 		httpAlive <- false
 		gologger.Error().Msgf("Could not serve http: %s\n", err)
 	}
+}
+
+// listenAndServe is http.Server.ListenAndServe (or ListenAndServeTLS with the
+// certificates of server.TLSConfig) on a listener that accepts at most
+// MaxHTTPConnections connections at a time. Further connections wait in the
+// kernel backlog until one is closed.
+func (h *HTTPServer) listenAndServe(server *http.Server, useTLS bool) error {
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		return err
+	}
+	listener = netutil.LimitListener(listener, h.options.GetMaxHTTPConnections())
+	if useTLS {
+		return server.ServeTLS(listener, "", "")
+	}
+	return server.Serve(listener)
 }
 
 func (h *HTTPServer) logger(handler http.Handler) http.HandlerFunc {

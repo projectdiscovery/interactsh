@@ -389,6 +389,7 @@ CONFIG:
    -csh, -server-header string          custom value of Server header in response
    -dv, -disable-version                disable publishing interactsh version in response header
    -mbs, -max-body-size value           maximum size of an http request body or smtp message kept in an interaction (the rest is dropped) (default 1mb)
+   -mhc, -max-http-connections int      maximum number of simultaneous connections on each of the http and https ports (default 10000)
 
 UPDATE:
    -up, -update                 update interactsh-server to latest version
