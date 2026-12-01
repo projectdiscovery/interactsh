@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -51,4 +52,56 @@ func TestRedisEvictsIdleConsumers(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, store.RemoveConsumer("bucket", "live"))
 	require.False(t, mr.Exists(store.dataKey("bucket")), "an idle consumer kept the shared data alive")
+}
+
+// TestRedisConsumerScriptsDoNotWalkConsumers checks that the number of Redis
+// commands run by a poll and by a deregister of a shared id does not depend on
+// how many consumers the id has.
+func TestRedisConsumerScriptsDoNotWalkConsumers(t *testing.T) {
+	commands := func(t *testing.T, consumers int) (poll, remove int) {
+		store, mr := newMiniredisStorage(t, time.Hour, 4)
+		require.NoError(t, store.SetID("bucket"))
+		for i := range consumers {
+			_, err := store.GetInteractionsWithIdForConsumer("bucket", fmt.Sprintf("c%d", i))
+			require.NoError(t, err)
+		}
+		// More than MaxSharedInteractions, so the poll also trims.
+		for range 8 {
+			require.NoError(t, store.AddInteractionWithId("bucket", []byte("interaction")))
+		}
+
+		before := mr.CommandCount()
+		unseen, err := store.GetInteractionsWithIdForConsumer("bucket", "c0")
+		require.NoError(t, err)
+		require.Len(t, unseen, 8)
+		poll = mr.CommandCount() - before
+
+		before = mr.CommandCount()
+		require.NoError(t, store.RemoveConsumer("bucket", "c0"))
+		remove = mr.CommandCount() - before
+		return poll, remove
+	}
+
+	poll, remove := commands(t, 2)
+	pollMany, removeMany := commands(t, 500)
+	require.Equal(t, poll, pollMany, "poll cost grows with the number of consumers")
+	require.Equal(t, remove, removeMany, "deregister cost grows with the number of consumers")
+}
+
+// TestRedisRemoveConsumerWithoutOffsets checks that a deregister still
+// succeeds, and keeps the shared data, when consumers are left in the
+// last-seen set but the offsets set is gone (for example after the two keys
+// expired a moment apart).
+func TestRedisRemoveConsumerWithoutOffsets(t *testing.T) {
+	store, mr := newMiniredisStorage(t, time.Hour, 0)
+	require.NoError(t, store.SetID("bucket"))
+	require.NoError(t, store.AddInteractionWithId("bucket", []byte("interaction")))
+	for _, consumer := range []string{"a", "b"} {
+		_, err := store.GetInteractionsWithIdForConsumer("bucket", consumer)
+		require.NoError(t, err)
+	}
+	mr.Del(store.offsetsKey("bucket"))
+
+	require.NoError(t, store.RemoveConsumer("bucket", "a"))
+	require.True(t, mr.Exists(store.dataKey("bucket")), "shared data dropped while a consumer is left")
 }
