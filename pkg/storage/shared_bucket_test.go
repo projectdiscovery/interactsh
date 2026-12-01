@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/syndtr/goleveldb/leveldb/util"
 )
 
 // Shared buckets created by SetID have no secret. A client must not be able
@@ -127,6 +128,108 @@ func TestSharedBucketIsBoundedBetweenPolls(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, sharedTestRecords(25, 26, 8), data)
 			})
+
+			t.Run("GetInteractionsWithId drains the bucket", func(t *testing.T) {
+				store := newStore(t, 10, 0)
+				add(t, store, sharedTestRecords(0, 3, 8))
+
+				data, err := store.GetInteractionsWithId("oast.test")
+				require.NoError(t, err)
+				require.Equal(t, sharedTestRecords(0, 3, 8), data)
+				data, err = store.GetInteractionsWithId("oast.test")
+				require.NoError(t, err)
+				require.Nil(t, data)
+			})
 		})
 	}
+}
+
+// With disk storage, the records of a shared bucket must leave the disk with
+// the bucket.
+func TestSharedBucketEvictionCleansLevelDB(t *testing.T) {
+	store, err := New(&Options{EvictionTTL: 100 * time.Millisecond, DbPath: t.TempDir()})
+	require.NoError(t, err)
+	defer store.Close() //nolint:errcheck
+
+	require.NoError(t, store.SetID("oast.test"))
+	for _, record := range sharedTestRecords(0, 3, 8) {
+		require.NoError(t, store.AddInteractionWithId("oast.test", []byte(record)))
+	}
+
+	countRecords := func() int {
+		iter := store.db.NewIterator(util.BytesPrefix([]byte("oast.test")), nil)
+		defer iter.Release()
+		count := 0
+		for iter.Next() {
+			count++
+		}
+		return count
+	}
+	require.Equal(t, 3, countRecords())
+
+	time.Sleep(200 * time.Millisecond)
+	store.cache.GetIfPresent("oast.test") // triggers the expiry
+	require.Eventually(t, func() bool { return countRecords() == 0 }, time.Second, 10*time.Millisecond)
+}
+
+// If the byte count of a shared bucket ever disagrees with its records,
+// storing must not index past the records, and the bucket must recover once
+// it has been emptied.
+func TestSharedBucketSizeDriftDoesNotPanic(t *testing.T) {
+	for _, disk := range []bool{false, true} {
+		name := "memory"
+		if disk {
+			name = "disk"
+		}
+		t.Run(name, func(t *testing.T) {
+			opts := &Options{EvictionTTL: time.Hour, MaxSharedBytes: 1000}
+			if disk {
+				opts.DbPath = t.TempDir()
+			}
+			store, err := New(opts)
+			require.NoError(t, err)
+			defer store.Close() //nolint:errcheck
+
+			require.NoError(t, store.SetID("oast.test"))
+			for _, record := range sharedTestRecords(0, 3, 8) {
+				require.NoError(t, store.AddInteractionWithId("oast.test", []byte(record)))
+			}
+			item, ok := store.cache.GetIfPresent("oast.test")
+			require.True(t, ok)
+			value := item.(*CorrelationData)
+			value.Lock()
+			value.sharedSize += 2000
+			value.Unlock()
+
+			require.NoError(t, store.AddInteractionWithId("oast.test", []byte(sharedTestRecords(3, 4, 8)[0])))
+			require.NoError(t, store.AddInteractionWithId("oast.test", []byte(sharedTestRecords(4, 5, 8)[0])))
+			data, err := store.GetInteractionsWithIdForConsumer("oast.test", "a")
+			require.NoError(t, err)
+			require.Equal(t, sharedTestRecords(4, 5, 8), data)
+		})
+	}
+}
+
+// With disk storage, records that could not be deleted must stay part of the
+// bucket rather than be left on disk untracked.
+func TestSharedBucketTrimKeepsRecordsOnWriteError(t *testing.T) {
+	store, err := New(&Options{EvictionTTL: time.Hour, DbPath: t.TempDir()})
+	require.NoError(t, err)
+	defer store.Close() //nolint:errcheck
+
+	require.NoError(t, store.SetID("oast.test"))
+	for _, record := range sharedTestRecords(0, 3, 8) {
+		require.NoError(t, store.AddInteractionWithId("oast.test", []byte(record)))
+	}
+	item, ok := store.cache.GetIfPresent("oast.test")
+	require.True(t, ok)
+	value := item.(*CorrelationData)
+
+	require.NoError(t, store.db.Close()) // every write fails from here on
+	value.Lock()
+	defer value.Unlock()
+	store.applyTrim(value, "oast.test", 2)
+	require.Equal(t, 3, store.dataLen(value))
+	require.Equal(t, 24, value.sharedSize)
+	require.Zero(t, value.sharedHead)
 }

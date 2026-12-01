@@ -43,4 +43,10 @@ type CorrelationData struct {
 	// Guarded by the embedded Mutex. Not persisted: only interaction blobs
 	// are written to disk, and uploads do not survive a restart.
 	Files []UploadedFile `json:"-"`
+	// sharedSize is the number of bytes held by a shared bucket. With disk
+	// storage, sharedSizes holds the size of each record and sharedHead the
+	// sequence number of the oldest one. Guarded by the embedded Mutex.
+	sharedSize  int
+	sharedSizes []int
+	sharedHead  uint64
 }
