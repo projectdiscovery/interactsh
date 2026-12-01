@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"iter"
 	"net"
 	"strconv"
 	"strings"
@@ -21,6 +22,9 @@ const (
 var (
 	xidAlphabetTable     = newAlphabetTable(xidAlphabet)
 	zbase32AlphabetTable = newAlphabetTable(zbase32Alphabet)
+	// idAlphabetTable holds the characters of either alphabet, the ones that
+	// continue an id-sized window into a longer token.
+	idAlphabetTable = newAlphabetTable(xidAlphabet + zbase32Alphabet)
 )
 
 func newAlphabetTable(alphabet string) [256]bool {
@@ -57,6 +61,113 @@ func (options *Options) isCorrelationID(s string) bool {
 		return false
 	}
 	return inAlphabet(zbase32AlphabetTable, s[options.CorrelationIdLength:])
+}
+
+const (
+	// maxRequestInteractions bounds the interactions one request can record,
+	// since every match serializes the whole request.
+	maxRequestInteractions = 16
+	// maxRequestLookups bounds the correlation ids one request can look up in
+	// the storage for windows inside a longer token, and again for whole
+	// tokens, so a request makes at most twice this many lookups. A host name
+	// has at most maxHostLength characters and so fewer id-sized windows than
+	// this, whatever the id length, so a valid name is always scanned in full.
+	maxRequestLookups = 256
+	// maxHostLength is the longest host name in text form (RFC 1035 section
+	// 2.3.4: 255 octets on the wire).
+	maxHostLength = 253
+)
+
+// isRegisteredCorrelationID reports whether correlationID belongs to a
+// registered session.
+func (options *Options) isRegisteredCorrelationID(correlationID string) bool {
+	_, err := options.Storage.GetCacheItem(correlationID)
+	return err == nil
+}
+
+// requestInteractions holds, for one request, the correlation ids already
+// looked up and the unique ids already recorded. Lookups of whole tokens and
+// of windows inside a longer token are counted apart, so that a long run of
+// id-alphabet text such as hex or base64 cannot use up the lookups of an id
+// written as a token of its own, as in "http://<id>.example.com".
+type requestInteractions struct {
+	registered    map[string]bool
+	recorded      map[string]struct{}
+	windowLookups int
+	tokenLookups  int
+}
+
+func newRequestInteractions() *requestInteractions {
+	return &requestInteractions{
+		registered: make(map[string]bool),
+		recorded:   make(map[string]struct{}),
+	}
+}
+
+// accept reports whether an interaction should be recorded for uniqueID: the
+// first time the request names it, if its correlation id is registered. The
+// lookup comes before the interaction is built, so an id-shaped string that
+// belongs to no session costs a lookup instead of an encode of the whole
+// request, and each correlation id is looked up once per request. wholeToken
+// tells which of the two lookup budgets a new lookup is charged to.
+func (m *requestInteractions) accept(options *Options, uniqueID string, wholeToken bool) bool {
+	if _, ok := m.recorded[uniqueID]; ok || len(m.recorded) >= maxRequestInteractions {
+		return false
+	}
+	correlationID := uniqueID[:options.CorrelationIdLength]
+	registered, ok := m.registered[correlationID]
+	if !ok {
+		if m.spent(wholeToken) {
+			return false
+		}
+		if wholeToken {
+			m.tokenLookups++
+		} else {
+			m.windowLookups++
+		}
+		registered = options.isRegisteredCorrelationID(correlationID)
+		m.registered[correlationID] = registered
+	}
+	if !registered {
+		return false
+	}
+	m.recorded[uniqueID] = struct{}{}
+	return true
+}
+
+// spent reports whether the lookups for whole tokens, or for windows inside a
+// longer token, are used up.
+func (m *requestInteractions) spent(wholeToken bool) bool {
+	if wholeToken {
+		return m.tokenLookups >= maxRequestLookups
+	}
+	return m.windowLookups >= maxRequestLookups
+}
+
+// done reports whether the request has recorded maxRequestInteractions or
+// used up both lookup budgets, after which nothing more is recorded.
+func (m *requestInteractions) done() bool {
+	return len(m.recorded) >= maxRequestInteractions || (m.spent(false) && m.spent(true))
+}
+
+// windows yields the substrings of s of length n, each with whether it is a
+// whole token: no character of either id alphabet before or after it in s.
+// A window is yielded while the lookups of its kind last, and the walk stops
+// when the request is done. Unlike stringsutil.SlideWithLength it starts no
+// goroutine, so the rest of a long input is not walked once nothing more can
+// be recorded.
+func (m *requestInteractions) windows(s string, n int) iter.Seq2[string, bool] {
+	return func(yield func(string, bool) bool) {
+		for i := 0; i+n <= len(s) && !m.done(); i++ {
+			wholeToken := (i == 0 || !idAlphabetTable[s[i-1]]) && (i+n == len(s) || !idAlphabetTable[s[i+n]])
+			if m.spent(wholeToken) {
+				continue
+			}
+			if !yield(s[i:i+n], wholeToken) {
+				return
+			}
+		}
+	}
 }
 
 func formatAddress(host string, port int) string {
