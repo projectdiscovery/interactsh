@@ -36,6 +36,9 @@ func New(options *Options) (*StorageDB, error) {
 	if options.MaxSharedInteractions <= 0 {
 		options.MaxSharedInteractions = defaultMaxSharedInteractions
 	}
+	if options.MaxSharedBytes <= 0 {
+		options.MaxSharedBytes = defaultMaxSharedBytes
+	}
 	storageDB := &StorageDB{Options: options}
 	cacheOptions := []cache.Option{
 		cache.WithMaximumSize(options.MaxSize),
@@ -194,7 +197,9 @@ func (s *StorageDB) AddInteraction(correlationID string, data []byte) error {
 	return nil
 }
 
-// AddInteractionWithId adds an interaction data to the id bucket
+// AddInteractionWithId adds an interaction data to the id bucket. The bucket
+// keeps at most MaxSharedInteractions interactions and MaxSharedBytes bytes,
+// dropping the oldest ones, whether or not anyone polls it.
 func (s *StorageDB) AddInteractionWithId(id string, data []byte) error {
 	if len(data) == 0 {
 		return nil
@@ -220,15 +225,15 @@ func (s *StorageDB) AddInteractionWithId(id string, data []byte) error {
 		}
 
 		value.Lock()
+		defer value.Unlock()
 		existingData, _ := s.db.Get([]byte(id), nil)
 		_ = s.db.Put([]byte(id), AppendMany("\n", existingData, []byte(ct)), nil)
-		value.Unlock()
 	} else {
 		value.Lock()
+		defer value.Unlock()
 		value.Data = append(value.Data, string(data))
-		value.Unlock()
 	}
-
+	s.enforceMaxBuffer(value, id)
 	return nil
 }
 
@@ -383,13 +388,21 @@ func (s *StorageDB) evictStaleConsumers(value *CorrelationData, id string) {
 	}
 }
 
+// enforceMaxBuffer drops the oldest interactions of a shared bucket until it
+// holds at most MaxSharedInteractions interactions and MaxSharedBytes bytes.
 func (s *StorageDB) enforceMaxBuffer(value *CorrelationData, id string) {
-	dataLen := s.dataLen(value, id)
-	if dataLen <= s.Options.MaxSharedInteractions {
-		return
+	sizes := s.recordSizes(value, id)
+	size := 0
+	for _, n := range sizes {
+		size += n
 	}
-	excess := dataLen - s.Options.MaxSharedInteractions
-	s.applyTrim(value, id, excess)
+	trimCount := 0
+	for ; len(sizes)-trimCount > s.Options.MaxSharedInteractions || size > s.Options.MaxSharedBytes; trimCount++ {
+		size -= sizes[trimCount]
+	}
+	if trimCount > 0 {
+		s.applyTrim(value, id, trimCount)
+	}
 }
 
 func (s *StorageDB) applyTrim(value *CorrelationData, id string, trimCount int) {
@@ -415,6 +428,8 @@ func (s *StorageDB) applyTrim(value *CorrelationData, id string, trimCount int) 
 		if trimCount >= len(value.Data) {
 			value.Data = nil
 		} else {
+			// clear the dropped strings so the backing array does not keep them alive
+			clear(value.Data[:trimCount])
 			value.Data = value.Data[trimCount:]
 		}
 	}
@@ -424,21 +439,22 @@ func (s *StorageDB) applyTrim(value *CorrelationData, id string, trimCount int) 
 	}
 }
 
-func (s *StorageDB) dataLen(value *CorrelationData, id string) int {
+// recordSizes returns the size in bytes of each interaction of a shared bucket.
+func (s *StorageDB) recordSizes(value *CorrelationData, id string) []int {
+	var sizes []int
 	if s.Options.UseDisk() {
-		raw, err := s.db.Get([]byte(id), nil)
-		if err != nil {
-			return 0
-		}
-		count := 0
+		raw, _ := s.db.Get([]byte(id), nil)
 		for _, d := range bytes.Split(raw, []byte("\n")) {
 			if len(d) > 0 {
-				count++
+				sizes = append(sizes, len(d))
 			}
 		}
-		return count
+		return sizes
 	}
-	return len(value.Data)
+	for _, d := range value.Data {
+		sizes = append(sizes, len(d))
+	}
+	return sizes
 }
 
 // RemoveID removes data for a correlation ID and data related to it.
