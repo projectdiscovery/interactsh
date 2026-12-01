@@ -4,11 +4,15 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/emersion/go-smtp"
 	"github.com/stretchr/testify/require"
@@ -55,6 +59,99 @@ func TestHTTPBodyIsTruncated(t *testing.T) {
 	interactions := rootTLDInteractions(t, store, "example.com")
 	require.Len(t, interactions, 1)
 	require.Equal(t, 1024, strings.Count(interactions[0].RawRequest, "<"))
+}
+
+// TestHTTPDirectoryResponseIsTruncated checks that a file served from
+// -http-directory reaches the client whole while the interaction keeps at most
+// MaxBodySize bytes of it; a smaller file is recorded whole.
+func TestHTTPDirectoryResponseIsTruncated(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "big.txt"), bytes.Repeat([]byte("<"), 64*1024), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "small.txt"), bytes.Repeat([]byte("<"), 512), 0o600))
+
+	cases := []struct {
+		file         string
+		size         int
+		expectStored int
+	}{
+		{file: "big.txt", size: 64 * 1024, expectStored: 1024},
+		{file: "small.txt", size: 512, expectStored: 512},
+	}
+	for _, tc := range cases {
+		t.Run(tc.file, func(t *testing.T) {
+			store := newTestStorage(t)
+			require.NoError(t, store.SetID("example.com"))
+
+			h, err := NewHTTPServer(&Options{
+				Domains:                  []string{"example.com"},
+				Storage:                  store,
+				RootTLD:                  true,
+				HTTPDirectory:            dir,
+				OriginURL:                "*",
+				CorrelationIdLength:      3,
+				CorrelationIdNonceLength: 3,
+				MaxBodySize:              1024,
+				Stats:                    &Metrics{},
+			})
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodGet, "http://example.com/s/"+tc.file, nil)
+			w := httptest.NewRecorder()
+			h.nontlsserver.Handler.ServeHTTP(w, req)
+
+			require.Equal(t, http.StatusOK, w.Code)
+			require.Equal(t, "text/plain; charset=utf-8", w.Header().Get("Content-Type"))
+			require.Equal(t, tc.size, strings.Count(w.Body.String(), "<"), "the client gets the whole file")
+
+			interactions := rootTLDInteractions(t, store, "example.com")
+			require.Len(t, interactions, 1)
+			require.Equal(t, tc.expectStored, strings.Count(interactions[0].RawResponse, "<"))
+		})
+	}
+}
+
+// TestHTTPLargeResponseIsStreamed checks that a response larger than
+// MaxBodySize reaches the client while the handler is still running, instead
+// of being buffered in full until the handler returns. Both write paths a
+// handler can take (Write and io.WriteString) are covered.
+func TestHTTPLargeResponseIsStreamed(t *testing.T) {
+	body := strings.Repeat("<", 256*1024)
+	writers := map[string]func(w http.ResponseWriter){
+		"Write":       func(w http.ResponseWriter) { _, _ = w.Write([]byte(body)) },
+		"WriteString": func(w http.ResponseWriter) { _, _ = io.WriteString(w, body) },
+	}
+	for name, write := range writers {
+		t.Run(name, func(t *testing.T) {
+			h, err := NewHTTPServer(&Options{
+				Domains:                  []string{"example.com"},
+				Storage:                  newTestStorage(t),
+				OriginURL:                "*",
+				CorrelationIdLength:      3,
+				CorrelationIdNonceLength: 3,
+				MaxBodySize:              1024,
+				Stats:                    &Metrics{},
+			})
+			require.NoError(t, err)
+
+			release := make(chan struct{})
+			srv := httptest.NewServer(h.logger(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				write(w)
+				<-release
+			})))
+			defer srv.Close()
+			defer close(release)
+
+			client := &http.Client{Timeout: 3 * time.Second}
+			resp, err := client.Get(srv.URL)
+			require.NoError(t, err, "the client got no response while the handler was still running")
+			defer func() { _ = resp.Body.Close() }()
+
+			got := make([]byte, 2048)
+			_, err = io.ReadFull(resp.Body, got)
+			require.NoError(t, err)
+			require.Equal(t, strings.Repeat("<", 2048), string(got))
+		})
+	}
 }
 
 func TestDefaultMaxBodySize(t *testing.T) {
