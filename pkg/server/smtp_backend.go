@@ -2,9 +2,11 @@ package server
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -25,13 +27,29 @@ func (b *interactshBackend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 	}, nil
 }
 
+// errAbandonedTransaction refuses MAIL on a connection that abandoned a
+// transaction. The 4xx reply makes a sender retry on a new connection.
+var errAbandonedTransaction = errors.New("a transaction was abandoned on this connection, reconnect to send another message")
+
 // interactshSession accepts all mail and auth, then forwards message bodies
 // to the existing interaction storage path.
+//
+// go-smtp reads a BDAT message in a goroutine and does not wait for it when
+// the transaction is reset. If the next BDAT transaction starts before that
+// goroutine ends, the old result goes to the new transaction and one of the
+// two goroutines blocks for ever, keeping its connection in memory
+// (emersion/go-smtp#326). So once a transaction with recipients is reset
+// before its message was read to the end, the session accepts no further
+// MAIL. mu guards the fields below, which Data reads from that goroutine.
 type interactshSession struct {
 	srv    *SMTPServer
 	remote net.Addr
-	from   string
-	to     []string
+
+	mu        sync.Mutex
+	from      string
+	to        []string
+	delivered bool
+	abandoned bool
 }
 
 func (s *interactshSession) AuthMechanisms() []string {
@@ -52,28 +70,55 @@ func (s *interactshSession) Auth(mech string) (sasl.Server, error) {
 }
 
 func (s *interactshSession) Mail(from string, _ *smtp.MailOptions) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.abandoned {
+		return errAbandonedTransaction
+	}
 	s.from = from
 	return nil
 }
 
 func (s *interactshSession) Rcpt(to string, _ *smtp.RcptOptions) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.to = append(s.to, to)
 	return nil
 }
 
-// Data keeps at most MaxBodySize bytes of the message. The rest is read and
-// dropped by go-smtp, so a large message is still recorded, truncated.
+// Data keeps at most MaxBodySize bytes of the message, so a large message is
+// still recorded, truncated. The rest is read and dropped here: only a
+// message read to its end counts as delivered, and an aborted BDAT
+// transaction fails that read with smtp.ErrDataReset.
 func (s *interactshSession) Data(r io.Reader) error {
 	body, err := io.ReadAll(io.LimitReader(r, s.srv.options.GetMaxBodySize()))
 	if err != nil {
 		return err
 	}
-	return s.srv.deliverSMTP(s.remote, s.from, s.to, body)
+	s.mu.Lock()
+	from, to := s.from, s.to
+	s.mu.Unlock()
+	if err := s.srv.deliverSMTP(s.remote, from, to, body); err != nil {
+		return err
+	}
+	if _, err := io.Copy(io.Discard, r); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.delivered = true
+	s.mu.Unlock()
+	return nil
 }
 
 func (s *interactshSession) Reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.to) > 0 && !s.delivered {
+		s.abandoned = true
+	}
 	s.from = ""
 	s.to = nil
+	s.delivered = false
 }
 
 func (s *interactshSession) Logout() error {
