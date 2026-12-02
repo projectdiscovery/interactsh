@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/projectdiscovery/interactsh/pkg/options"
 	"github.com/stretchr/testify/require"
 )
 
@@ -88,4 +89,36 @@ func TestWriteLines(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, strings.Join(fileURLs, "\n")+"\n", string(gotURLs))
 	})
+}
+
+func TestProtocolSelected(t *testing.T) {
+	dnsOnly := &options.CLIClientOptions{DNSOnly: true}
+	httpOnly := &options.CLIClientOptions{HTTPOnly: true}
+	smtpOnly := &options.CLIClientOptions{SmtpOnly: true}
+	dnsAndHTTP := &options.CLIClientOptions{DNSOnly: true, HTTPOnly: true}
+
+	tests := []struct {
+		protocol string
+		opts     *options.CLIClientOptions
+		want     bool
+	}{
+		{"dns", dnsOnly, true},
+		{"http", dnsOnly, false},
+		{"smtp", dnsOnly, false},
+		{"http", httpOnly, true},
+		{"https", httpOnly, true},
+		{"dns", httpOnly, false},
+		{"smtp", smtpOnly, true},
+		{"dns", smtpOnly, false},
+		{"dns", dnsAndHTTP, true},
+		{"https", dnsAndHTTP, true},
+		{"smtp", dnsAndHTTP, false},
+		{"ftp", dnsAndHTTP, false},
+		{"ldap", dnsOnly, false},
+	}
+	for _, tt := range tests {
+		if got := protocolSelected(tt.protocol, tt.opts); got != tt.want {
+			t.Errorf("protocolSelected(%q, %+v) = %v, want %v", tt.protocol, *tt.opts, got, tt.want)
+		}
+	}
 }

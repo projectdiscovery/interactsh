@@ -301,6 +301,9 @@ func main() {
 				}
 			}
 		} else {
+			if !noFilter && !protocolSelected(interaction.Protocol, cliOptions) {
+				return
+			}
 			b, err := json.Marshal(interaction)
 			if err != nil {
 				gologger.Error().Msgf("Could not marshal json output: %s\n", err)
@@ -427,6 +430,21 @@ func uploadFiles(c *client.Client, cliOptions *options.CLIClientOptions) []strin
 		}
 	}
 	return urls
+}
+
+// protocolSelected reports whether -dns-only, -http-only or -smtp-only selects
+// an interaction of the given protocol. The text output applies the same rule
+// in its switch; JSON output needs it too, or the flags are ignored with -json.
+func protocolSelected(protocol string, cliOptions *options.CLIClientOptions) bool {
+	switch protocol {
+	case "dns":
+		return cliOptions.DNSOnly
+	case "http", "https":
+		return cliOptions.HTTPOnly
+	case "smtp":
+		return cliOptions.SmtpOnly
+	}
+	return false
 }
 
 func writeOutput(outputFile *os.File, builder *bytes.Buffer) {
