@@ -318,9 +318,7 @@ func (h *HTTPServer) defaultHandler(w http.ResponseWriter, req *http.Request) {
 				}
 			}
 			if status := values.Get("status"); status != "" {
-				if parsed, err := strconv.Atoi(status); err == nil {
-					w.WriteHeader(parsed)
-				}
+				writeStatusParam(w, status)
 			}
 		}
 		h.staticHandler.ServeHTTP(w, req)
@@ -380,6 +378,15 @@ func decodeB64BodyPath(path string) []byte {
 //	header (response header)
 //	status (response status code)
 //	delay (response time)
+// writeStatusParam writes the status code requested with the status query
+// parameter. Values that are not valid HTTP status codes are ignored, because
+// net/http panics on WriteHeader codes outside 100-999.
+func writeStatusParam(w http.ResponseWriter, status string) {
+	if parsed, err := strconv.Atoi(status); err == nil && parsed >= 100 && parsed <= 999 {
+		w.WriteHeader(parsed)
+	}
+}
+
 func writeResponseFromDynamicRequest(w http.ResponseWriter, req *http.Request) {
 	values := req.URL.Query()
 
@@ -398,8 +405,7 @@ func writeResponseFromDynamicRequest(w http.ResponseWriter, req *http.Request) {
 		time.Sleep(time.Duration(parsed) * time.Second)
 	}
 	if status := values.Get("status"); status != "" {
-		parsed, _ := strconv.Atoi(status)
-		w.WriteHeader(parsed)
+		writeStatusParam(w, status)
 	}
 	if body := values.Get("body"); body != "" {
 		_, _ = w.Write([]byte(body))
