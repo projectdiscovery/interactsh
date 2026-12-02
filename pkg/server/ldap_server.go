@@ -126,12 +126,14 @@ const maxLDAPSearchInteractions = 16
 func (ldapServer *LDAPServer) handleSearchInteractions(baseDN, reqString, host string) {
 	type match struct{ uniqueID, fullID string }
 	seen := make(map[match]struct{})
+	idLength := ldapServer.options.GetIdLength()
 	for _, part := range stringsutil.SplitAny(baseDN, "=,") {
 		partChunks := strings.Split(part, ".")
 		for i, partChunk := range partChunks {
 			// fullID is the same for every window of partChunk, so join once.
 			fullID := ""
-			for scanChunk := range stringsutil.SlideWithLength(partChunk, ldapServer.options.GetIdLength()) {
+			for start := 0; start+idLength <= len(partChunk); start++ {
+				scanChunk := partChunk[start : start+idLength]
 				if !ldapServer.options.isCorrelationID(scanChunk) {
 					continue
 				}
