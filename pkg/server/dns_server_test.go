@@ -14,7 +14,7 @@ func TestDNSServerReturnsAAAARecords(t *testing.T) {
 	dnsServer := NewDNSServer("udp", opts)
 
 	msg := new(dns.Msg)
-	dnsServer.handleACNAMEANY(dns.Fqdn("test.example.com"), msg)
+	dnsServer.handleACNAMEANY(dns.Fqdn("test.example.com"), dns.TypeANY, msg)
 
 	require.True(t, hasRecord(msg.Answer, dns.TypeA, "192.0.2.1"), "expected A record")
 	require.True(t, hasRecord(msg.Answer, dns.TypeAAAA, "2001:db8::1"), "expected AAAA record")
@@ -26,7 +26,7 @@ func TestDNSServerIPv6OnlyResponses(t *testing.T) {
 	dnsServer := NewDNSServer("udp", opts)
 
 	msg := new(dns.Msg)
-	dnsServer.handleACNAMEANY(dns.Fqdn("ipv6.example.com"), msg)
+	dnsServer.handleACNAMEANY(dns.Fqdn("ipv6.example.com"), dns.TypeANY, msg)
 
 	require.False(t, hasRecord(msg.Answer, dns.TypeA, ""), "did not expect IPv4 record")
 	require.True(t, hasRecord(msg.Answer, dns.TypeAAAA, "2001:db8::5"), "expected IPv6 answer")
@@ -39,7 +39,7 @@ func TestDNSServerCustomIPv6Record(t *testing.T) {
 
 	msg := new(dns.Msg)
 	msg.Question = []dns.Question{{Name: dns.Fqdn("ipv6.example.com"), Qtype: dns.TypeAAAA}}
-	dnsServer.handleACNAMEANY(dns.Fqdn("ipv6.example.com"), msg)
+	dnsServer.handleACNAMEANY(dns.Fqdn("ipv6.example.com"), dns.TypeAAAA, msg)
 
 	require.True(t, hasRecord(msg.Answer, dns.TypeAAAA, "2001:db8::dead"), "expected custom AAAA record")
 }
@@ -49,7 +49,7 @@ func TestDNSServerNoConfiguredIPs(t *testing.T) {
 	dnsServer := NewDNSServer("udp", opts)
 
 	msg := new(dns.Msg)
-	dnsServer.handleACNAMEANY(dns.Fqdn("empty.example.com"), msg)
+	dnsServer.handleACNAMEANY(dns.Fqdn("empty.example.com"), dns.TypeANY, msg)
 
 	require.Empty(t, msg.Answer, "expected no answers when no IPs configured")
 	require.Empty(t, msg.Extra, "expected no glue records when no IPs configured")
@@ -60,7 +60,7 @@ func TestDNSGlueRecordsIncludeBothFamilies(t *testing.T) {
 	dnsServer := NewDNSServer("udp", opts)
 
 	msg := new(dns.Msg)
-	dnsServer.handleACNAMEANY(dns.Fqdn("glue.example.com"), msg)
+	dnsServer.handleACNAMEANY(dns.Fqdn("glue.example.com"), dns.TypeANY, msg)
 
 	require.True(t, hasRecord(msg.Extra, dns.TypeA, "192.0.2.1"), "expected IPv4 glue")
 	require.True(t, hasRecord(msg.Extra, dns.TypeAAAA, "2001:db8::1"), "expected IPv6 glue")
@@ -71,7 +71,7 @@ func TestDNSServerDefaultIPv4Answer(t *testing.T) {
 	dnsServer := NewDNSServer("udp", opts)
 
 	msg := new(dns.Msg)
-	dnsServer.handleACNAMEANY(dns.Fqdn("test.example.com"), msg)
+	dnsServer.handleACNAMEANY(dns.Fqdn("test.example.com"), dns.TypeANY, msg)
 
 	require.Len(t, msg.Answer, 1)
 	require.True(t, hasRecord(msg.Answer, dns.TypeA, "192.0.2.50"))
@@ -84,7 +84,7 @@ func TestDNSServerCustomIPv4Record(t *testing.T) {
 
 	msg := new(dns.Msg)
 	msg.Question = []dns.Question{{Name: dns.Fqdn("app.example.com"), Qtype: dns.TypeA}}
-	dnsServer.handleACNAMEANY(dns.Fqdn("app.example.com"), msg)
+	dnsServer.handleACNAMEANY(dns.Fqdn("app.example.com"), dns.TypeA, msg)
 
 	require.True(t, hasRecord(msg.Answer, dns.TypeA, "198.51.100.5"), "expected custom IPv4 answer")
 	require.False(t, hasRecord(msg.Answer, dns.TypeA, "192.0.2.50"), "default address should be overridden")
@@ -97,9 +97,9 @@ func TestDNSServerCustomCNAMEAnswersEveryQueryType(t *testing.T) {
 	name := dns.Fqdn("_validation.example.com")
 
 	handlers := map[uint16]func(string, *dns.Msg){
-		dns.TypeA:     dnsServer.handleACNAMEANY,
-		dns.TypeAAAA:  dnsServer.handleACNAMEANY,
-		dns.TypeCNAME: dnsServer.handleACNAMEANY,
+		dns.TypeA:     func(name string, msg *dns.Msg) { dnsServer.handleACNAMEANY(name, dns.TypeA, msg) },
+		dns.TypeAAAA:  func(name string, msg *dns.Msg) { dnsServer.handleACNAMEANY(name, dns.TypeAAAA, msg) },
+		dns.TypeCNAME: func(name string, msg *dns.Msg) { dnsServer.handleACNAMEANY(name, dns.TypeCNAME, msg) },
 		dns.TypeTXT:   dnsServer.handleTXT,
 		dns.TypeMX:    dnsServer.handleMX,
 	}
@@ -174,7 +174,7 @@ func TestDNSServerMultipleIPv4Addresses(t *testing.T) {
 	dnsServer := NewDNSServer("udp", opts)
 
 	msg := new(dns.Msg)
-	dnsServer.handleACNAMEANY(dns.Fqdn("multi.example.com"), msg)
+	dnsServer.handleACNAMEANY(dns.Fqdn("multi.example.com"), dns.TypeANY, msg)
 
 	require.Len(t, msg.Answer, 3)
 	require.True(t, hasRecord(msg.Answer, dns.TypeA, "192.0.2.1"))
@@ -187,7 +187,7 @@ func TestDNSServerMixedIPv4AndIPv6(t *testing.T) {
 	dnsServer := NewDNSServer("udp", opts)
 
 	msg := new(dns.Msg)
-	dnsServer.handleACNAMEANY(dns.Fqdn("mixed.example.com"), msg)
+	dnsServer.handleACNAMEANY(dns.Fqdn("mixed.example.com"), dns.TypeANY, msg)
 
 	require.Len(t, msg.Answer, 4)
 	require.True(t, hasRecord(msg.Answer, dns.TypeA, "192.0.2.1"))

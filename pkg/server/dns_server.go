@@ -120,14 +120,14 @@ func (h *DNSServer) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 			case dns.TypeNS:
 				h.handleNS(domain, m)
 			case dns.TypeA, dns.TypeAAAA:
-				h.handleACNAMEANY(domain, m)
+				h.handleACNAMEANY(domain, question.Qtype, m)
 			}
 
 			gologger.Debug().Msgf("Got acme dns response: \n%s\n", m.String())
 		} else {
 			switch question.Qtype {
 			case dns.TypeA, dns.TypeAAAA, dns.TypeCNAME, dns.TypeANY:
-				h.handleACNAMEANY(domain, m)
+				h.handleACNAMEANY(domain, question.Qtype, m)
 			case dns.TypeMX:
 				h.handleMX(domain, m)
 			case dns.TypeNS:
@@ -184,13 +184,7 @@ func (h *DNSServer) handleACMETXTChallenge(zone string, m *dns.Msg) error {
 }
 
 // handleACNAMEANY handles A, CNAME or ANY queries for DNS server
-func (h *DNSServer) handleACNAMEANY(zone string, m *dns.Msg) {
-	// Determine the query type from the question
-	var qtype = dns.TypeA
-	if len(m.Question) > 0 {
-		qtype = m.Question[0].Qtype
-	}
-
+func (h *DNSServer) handleACNAMEANY(zone string, qtype uint16, m *dns.Msg) {
 	// Check for custom records
 	customRecords := h.customRecords.checkCustomResponse(zone, qtype)
 	if len(customRecords) > 0 {
@@ -204,15 +198,10 @@ func (h *DNSServer) handleACNAMEANY(zone string, m *dns.Msg) {
 
 	// No custom records, use default IP
 	nsHeader := dns.RR_Header{Name: zone, Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: h.timeToLive}
-	h.resultFunction(nsHeader, zone, h.ipAddresses, m)
+	h.resultFunction(nsHeader, zone, qtype, h.ipAddresses, m)
 }
 
-func (h *DNSServer) resultFunction(nsHeader dns.RR_Header, zone string, ipAddresses []net.IP, m *dns.Msg) {
-	qtype := uint16(dns.TypeANY)
-	if len(m.Question) > 0 {
-		qtype = m.Question[0].Qtype
-	}
-
+func (h *DNSServer) resultFunction(nsHeader dns.RR_Header, zone string, qtype uint16, ipAddresses []net.IP, m *dns.Msg) {
 	unique := uniqueIPs(ipAddresses)
 	var answered bool
 	for _, ipAddress := range unique {
