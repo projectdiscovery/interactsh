@@ -132,11 +132,17 @@ func (ldapServer *LDAPServer) handleSearchInteractions(baseDN, reqString, host s
 		for i, partChunk := range partChunks {
 			// fullID is the same for every window of partChunk, so join once.
 			fullID := ""
+			chunkSeen := make(map[string]struct{})
 			for start := 0; start+idLength <= len(partChunk); start++ {
 				scanChunk := partChunk[start : start+idLength]
 				if !ldapServer.options.isCorrelationID(scanChunk) {
 					continue
 				}
+				// Skip repeated windows within this chunk before hashing the full key.
+				if _, ok := chunkSeen[scanChunk]; ok {
+					continue
+				}
+				chunkSeen[scanChunk] = struct{}{}
 				if fullID == "" {
 					fullID = strings.Join(partChunks[:i+1], ".")
 				}
