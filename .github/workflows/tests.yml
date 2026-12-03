@@ -7,6 +7,7 @@ on:
       - '**.mod'
       - '.golangci.yml'
       - '.golangci-lint-version'
+      - '.github/workflows/tests.yml'
   push:
     branches:
       - dev
@@ -15,6 +16,7 @@ on:
       - '**.mod'
       - '.golangci.yml'
       - '.golangci-lint-version'
+      - '.github/workflows/tests.yml'
   workflow_dispatch:
 
 jobs:  
