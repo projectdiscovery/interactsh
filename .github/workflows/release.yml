@@ -9,8 +9,6 @@ on:
 jobs:
   release:
     uses: projectdiscovery/workflows/.github/workflows/goreleaser-publish.yaml@v1
-    with:
-      runs-on: ubuntu-latest-16-cores
     permissions:
       contents: write
     secrets:
