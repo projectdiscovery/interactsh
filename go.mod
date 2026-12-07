@@ -21,7 +21,7 @@ require (
 	github.com/projectdiscovery/goflags v0.2.3
 	github.com/projectdiscovery/goimpacket v0.1.0
 	github.com/projectdiscovery/gologger v1.1.77
-	github.com/projectdiscovery/ldapserver v1.0.2-0.20240219154113-dcc758ebc0cb
+	github.com/projectdiscovery/ldapserver v1.0.2-0.20261110064013-dacaa6c31cfe
 	github.com/projectdiscovery/retryabledns v1.0.121
 	github.com/projectdiscovery/retryablehttp-go v1.3.37
 	github.com/projectdiscovery/utils v0.11.17
@@ -69,8 +69,8 @@ require (
 	github.com/fatih/color v1.18.0 // indirect
 	github.com/gaissmai/bart v0.30.0 // indirect
 	github.com/geoffgarside/ber v1.1.0 // indirect
-	github.com/go-asn1-ber/asn1-ber v1.5.8-0.20250403174932-29230038a667 // indirect
-	github.com/go-ldap/ldap/v3 v3.4.12 // indirect
+	github.com/go-asn1-ber/asn1-ber v1.5.8 // indirect
+	github.com/go-ldap/ldap/v3 v3.4.14 // indirect
 	github.com/go-ole/go-ole v1.3.0 // indirect
 	github.com/golang/snappy v1.0.0 // indirect
 	github.com/google/go-github/v92 v92.0.0 // indirect
@@ -87,7 +87,6 @@ require (
 	github.com/klauspost/compress v1.20.2 // indirect
 	github.com/klauspost/cpuid/v2 v2.3.0 // indirect
 	github.com/logrusorgru/aurora/v4 v4.0.0 // indirect
-	github.com/lor00x/goldap v0.0.0-20240304151906-8d785c64d1c8 // indirect
 	github.com/lucasb-eyer/go-colorful v1.2.0 // indirect
 	github.com/lufia/plan9stats v0.0.0-20250827001030-24949be3fa54 // indirect
 	github.com/mattn/go-colorable v0.1.14 // indirect
@@ -123,6 +122,7 @@ require (
 	github.com/tidwall/tinyqueue v0.1.1 // indirect
 	github.com/tklauser/go-sysconf v0.3.16 // indirect
 	github.com/tklauser/numcpus v0.11.0 // indirect
+	github.com/vjeantet/goldap v0.0.0-20261205103822-aade2d6f67dc // indirect
 	github.com/weppos/publicsuffix-go v0.50.4-0.20260918082853-3c3d7dc4a0cb // indirect
 	github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e // indirect
 	github.com/yuin/goldmark v1.8.6 // indirect
