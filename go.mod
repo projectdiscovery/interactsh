@@ -8,7 +8,7 @@ require (
 	github.com/caddyserver/certmagic v0.25.3
 	github.com/docker/go-units v0.5.0
 	github.com/emersion/go-sasl v0.0.0-20241020182733-b788ff22d5a6
-	github.com/emersion/go-smtp v0.24.0
+	github.com/emersion/go-smtp v0.25.1
 	github.com/fclairamb/ftpserverlib v0.33.2
 	github.com/goburrow/cache v0.1.4
 	github.com/google/uuid v1.6.0
