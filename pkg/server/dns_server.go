@@ -112,10 +112,10 @@ func (h *DNSServer) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 			case dns.TypeSOA:
 				h.handleSOA(domain, m)
 			case dns.TypeTXT:
-				err := h.handleACMETXTChallenge(domain, m)
-				if err != nil {
-					fmt.Printf("handleACMETXTChallenge for zone %s err: %+v\n", domain, err)
-					return
+				// No stored challenge is an empty answer, not a reason to drop the
+				// reply: returning here left the resolver waiting for a timeout.
+				if err := h.handleACMETXTChallenge(domain, m); err != nil {
+					gologger.Debug().Msgf("handleACMETXTChallenge for zone %s: %s\n", domain, err)
 				}
 			case dns.TypeNS:
 				h.handleNS(domain, m)
@@ -649,7 +649,7 @@ func (h *DNSServer) addCustomRecordToMessage(record CustomRecordConfig, zone str
 	switch record.Type {
 	case "A":
 		ip := net.ParseIP(record.Value)
-		if ip == nil {
+		if ip == nil || ip.To4() == nil {
 			return fmt.Errorf("invalid IPv4 address for A record: %s", record.Value)
 		}
 		m.Answer = append(m.Answer, &dns.A{
@@ -683,7 +683,7 @@ func (h *DNSServer) addCustomRecordToMessage(record CustomRecordConfig, zone str
 	case "TXT":
 		m.Answer = append(m.Answer, &dns.TXT{
 			Hdr: dns.RR_Header{Name: zone, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: ttl},
-			Txt: []string{record.Value},
+			Txt: splitTXT(record.Value),
 		})
 	case "NS":
 		m.Answer = append(m.Answer, &dns.NS{
@@ -696,3 +696,38 @@ func (h *DNSServer) addCustomRecordToMessage(record CustomRecordConfig, zone str
 
 	return nil
 }
+
+// splitTXT splits a TXT value into character-strings that each decode to at
+// most 255 wire bytes, the most one string can carry. A longer single string
+// cannot be packed, which made the whole reply fail to send. Chunk boundaries
+// never break an escape sequence: the packer decodes escapes per string and
+// drops a trailing backslash, so splitting one across strings would corrupt
+// the wire value.
+func splitTXT(value string) []string {
+	const maxChunk = 255
+	var chunks []string
+	start, decoded := 0, 0
+	for i := 0; i < len(value); {
+		raw, dec := 1, 1
+		if value[i] == '\\' {
+			rest := value[i+1:]
+			switch {
+			case len(rest) >= 3 && isDigit(rest[0]) && isDigit(rest[1]) && isDigit(rest[2]):
+				raw = 4 // \DDD, one wire byte
+			case len(rest) >= 1:
+				raw = 2 // \X, one wire byte
+			default:
+				raw, dec = 1, 0 // trailing lone backslash, the packer drops it
+			}
+		}
+		if decoded+dec > maxChunk {
+			chunks = append(chunks, value[start:i])
+			start, decoded = i, 0
+		}
+		decoded += dec
+		i += raw
+	}
+	return append(chunks, value[start:])
+}
+
+func isDigit(b byte) bool { return b >= '0' && b <= '9' }
