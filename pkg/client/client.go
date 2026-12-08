@@ -833,7 +833,7 @@ func (c *Client) SaveSessionTo(filename string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filename, data, os.ModePerm)
+	return os.WriteFile(filename, data, 0o600)
 }
 
 // newAnonymousCorrelationID returns an xid-formatted correlation id that
