@@ -232,15 +232,15 @@ func startTestDNSServer(t *testing.T, opts *Options) {
 	alive := make(chan bool, 2)
 	go server.ListenAndServe(alive)
 	<-alive
-	// ListenAndServe signals before the socket is bound, and a UDP dial
-	// succeeds when nothing is listening. Wait until a query is answered.
+	// A UDP dial never contacts the remote, so it cannot prove the server
+	// is listening. Send a real query until one is answered.
 	require.Eventually(t, func() bool {
 		msg := new(dns.Msg)
-		msg.SetQuestion("ready."+dns.Fqdn(opts.Domains[0]), dns.TypeA)
+		msg.SetQuestion("probe."+opts.Domains[0]+".", dns.TypeA)
 		client := &dns.Client{Net: "udp", Timeout: 100 * time.Millisecond}
 		_, _, err := client.Exchange(msg, fmt.Sprintf("127.0.0.1:%d", opts.DnsPort))
 		return err == nil
-	}, 2*time.Second, 10*time.Millisecond)
+	}, 5*time.Second, 50*time.Millisecond)
 	t.Cleanup(func() { _ = server.server.Shutdown() })
 }
 
