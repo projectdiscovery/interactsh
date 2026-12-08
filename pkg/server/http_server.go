@@ -313,8 +313,8 @@ func (h *HTTPServer) defaultHandler(w http.ResponseWriter, req *http.Request) {
 				}
 			}
 			if delay := values.Get("delay"); delay != "" {
-				if parsed, err := strconv.Atoi(delay); err == nil {
-					time.Sleep(time.Duration(parsed) * time.Second)
+				if parsed, err := strconv.Atoi(delay); err == nil && !waitDelay(req, parsed) {
+					return
 				}
 			}
 			if status := values.Get("status"); status != "" {
@@ -369,6 +369,23 @@ func decodeB64BodyPath(path string) []byte {
 	return nil
 }
 
+// waitDelay waits for the requested number of seconds. It returns false when
+// the client went away first, so the handler does not stay busy (and keep the
+// connection) for the whole delay of a request nobody is waiting on.
+func waitDelay(req *http.Request, seconds int) bool {
+	if seconds <= 0 {
+		return true
+	}
+	timer := time.NewTimer(time.Duration(seconds) * time.Second)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-req.Context().Done():
+		return false
+	}
+}
+
 // writeResponseFromDynamicRequest writes a response to http.ResponseWriter
 // based on dynamic data from HTTP URL Query parameters.
 //
@@ -402,7 +419,9 @@ func writeResponseFromDynamicRequest(w http.ResponseWriter, req *http.Request) {
 	}
 	if delay := values.Get("delay"); delay != "" {
 		parsed, _ := strconv.Atoi(delay)
-		time.Sleep(time.Duration(parsed) * time.Second)
+		if !waitDelay(req, parsed) {
+			return
+		}
 	}
 	if status := values.Get("status"); status != "" {
 		writeStatusParam(w, status)
