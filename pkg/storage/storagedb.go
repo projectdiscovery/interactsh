@@ -105,7 +105,9 @@ func (s *StorageDB) onCacheRemoval(key cache.Key, value cache.Value) {
 		if cur, ok := s.registered[k]; ok && cur.data == cd {
 			delete(s.registered, k)
 		}
-		s.registeredMu.Unlock()
+		// The handoff from pendingReReg to registered stays inside
+		// registeredMu so a concurrent SetIDPublicKey either sees the id as
+		// taken or publishes first; it can never slip into the gap.
 		s.pendingMu.Lock()
 		data, pending := s.pendingReReg[k]
 		delete(s.pendingReReg, k)
@@ -113,9 +115,10 @@ func (s *StorageDB) onCacheRemoval(key cache.Key, value cache.Value) {
 		if pending {
 			// The expired entry is really gone now; publishing the
 			// replacement earlier would have reused the doomed slot.
-			s.registeredMu.Lock()
 			s.registered[k] = &registeredEntry{data: data, at: time.Now()}
-			s.registeredMu.Unlock()
+		}
+		s.registeredMu.Unlock()
+		if pending {
 			s.cache.Put(k, data)
 		}
 	}
@@ -174,7 +177,6 @@ func (s *StorageDB) SetIDPublicKey(correlationID, secretKey, publicKey string) e
 	s.registeredMu.Lock()
 	entry, taken := s.registered[correlationID]
 	stale := taken && s.Options.EvictionTTL > 0 && time.Since(entry.at) > s.Options.EvictionTTL
-	s.registeredMu.Unlock()
 	if !found && !taken {
 		// A re-registration already waiting on the removal of the expired
 		// entry is still a duplicate; publishing over it would race the same
@@ -184,6 +186,7 @@ func (s *StorageDB) SetIDPublicKey(correlationID, secretKey, publicKey string) e
 		s.pendingMu.Unlock()
 		taken = waiting
 	}
+	s.registeredMu.Unlock()
 	if found || (taken && !stale) {
 		return errors.New("correlation-id provided already exists")
 	}

@@ -188,3 +188,66 @@ func TestSetIDPublicKeyReRegisterSurvivesQueuedExpiryRemoval(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, data, 1)
 }
+
+// The pending-removal path, forced directly: seed the state the stale branch
+// produces (expired cache entry gone, replacement waiting in pendingReReg)
+// and drive the removal callback.
+func TestOnCacheRemovalPublishesPendingReRegistration(t *testing.T) {
+	mem, err := New(&Options{EvictionTTL: time.Minute, EvictionStrategy: EvictionStrategySliding})
+	require.NoError(t, err)
+
+	oldData := &CorrelationData{SecretKey: "old"}
+	newData := &CorrelationData{SecretKey: "new"}
+	mem.pendingReReg["abc"] = newData
+
+	mem.onCacheRemoval("abc", oldData)
+
+	require.Empty(t, mem.pendingReReg)
+	mem.registeredMu.Lock()
+	entry, ok := mem.registered["abc"]
+	mem.registeredMu.Unlock()
+	require.True(t, ok, "pending replacement not recorded")
+	require.Same(t, newData, entry.data)
+	v, found := mem.cache.GetIfPresent("abc")
+	require.True(t, found, "pending replacement not published to the cache")
+	require.Same(t, newData, v.(*CorrelationData))
+}
+
+// A concurrent registration during the removal callback's handoff must not
+// slip between the pending delete and the record: exactly one registration
+// wins and the map and the cache agree on the winner.
+func TestOnCacheRemovalHandoffRejectsConcurrentRegistration(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		mem, err := New(&Options{EvictionTTL: time.Minute, EvictionStrategy: EvictionStrategySliding})
+		require.NoError(t, err)
+
+		priv, err := rsa.GenerateKey(rand.Reader, 2048)
+		require.NoError(t, err)
+		der, err := x509.MarshalPKIXPublicKey(priv.Public())
+		require.NoError(t, err)
+		pub := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: der}))
+
+		pendingData := &CorrelationData{SecretKey: "pending"}
+		mem.pendingReReg["abc"] = pendingData
+
+		regErr := make(chan error, 1)
+		go func() { regErr <- mem.SetIDPublicKey("abc", "secret", pub) }()
+		mem.onCacheRemoval("abc", &CorrelationData{SecretKey: "old"})
+
+		err = <-regErr
+		mem.registeredMu.Lock()
+		entry, ok := mem.registered["abc"]
+		mem.registeredMu.Unlock()
+		require.True(t, ok, "no registration recorded")
+		v, found := mem.cache.GetIfPresent("abc")
+		require.True(t, found, "no session in cache")
+		require.Same(t, entry.data, v.(*CorrelationData), "map and cache disagree on the winner")
+		if err == nil {
+			// The direct registration won; it must be the recorded one.
+			require.NotSame(t, pendingData, entry.data)
+		} else {
+			// The pending replacement won; it must be the recorded one.
+			require.Same(t, pendingData, entry.data)
+		}
+	}
+}
