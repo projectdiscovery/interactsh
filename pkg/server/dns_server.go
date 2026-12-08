@@ -63,7 +63,10 @@ func NewDNSServer(network string, options *Options) *DNSServer {
 
 // ListenAndServe listens on dns ports for the server.
 func (h *DNSServer) ListenAndServe(dnsAlive chan bool) {
-	dnsAlive <- true
+	// Signal readiness only once the socket is bound. Sending before
+	// ListenAndServe races the first query on a loaded machine, which then
+	// reads ICMP port-unreachable as "connection refused".
+	h.server.NotifyStartedFunc = func() { dnsAlive <- true }
 	if err := h.server.ListenAndServe(); err != nil {
 		gologger.Error().Msgf("Could not listen for %s DNS on %s (%s)\n", strings.ToUpper(h.server.Net), h.server.Addr, err)
 		dnsAlive <- false
