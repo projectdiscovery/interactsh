@@ -161,3 +161,30 @@ func TestSetIDPublicKeyReRegisterAfterExpiry(t *testing.T) {
 	// A fresh id whose insertion is queued must still reject a duplicate.
 	require.Error(t, mem.SetIDPublicKey("abc", "secret", pub), "duplicate registration must still be rejected")
 }
+
+func TestSetIDPublicKeyReRegisterSurvivesQueuedExpiryRemoval(t *testing.T) {
+	mem, err := New(&Options{EvictionTTL: 300 * time.Millisecond, EvictionStrategy: EvictionStrategySliding})
+	require.NoError(t, err)
+
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	der, err := x509.MarshalPKIXPublicKey(priv.Public())
+	require.NoError(t, err)
+	pub := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: der}))
+
+	require.NoError(t, mem.SetIDPublicKey("doomed", "secret", pub))
+	time.Sleep(time.Second)
+	// The expired entry's removal is queued by the GetIfPresent inside this
+	// call. The replacement must still be live once the removal completes.
+	require.NoError(t, mem.SetIDPublicKey("doomed", "secret", pub))
+
+	require.Eventually(t, func() bool {
+		_, ok := mem.cache.GetIfPresent("doomed")
+		return ok
+	}, 3*time.Second, 10*time.Millisecond, "re-registered session lost to the queued expiry removal")
+
+	require.NoError(t, mem.AddInteraction("doomed", []byte(`{"protocol":"dns"}`)))
+	data, _, err := mem.GetInteractions("doomed", "secret")
+	require.NoError(t, err)
+	require.Len(t, data, 1)
+}
