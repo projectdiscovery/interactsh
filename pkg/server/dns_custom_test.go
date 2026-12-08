@@ -56,3 +56,41 @@ func TestDNSServerCustomARecordWithIPv6ValueIsRejected(t *testing.T) {
 	require.Error(t, err)
 	require.Empty(t, msg.Answer)
 }
+
+// An escape sequence that straddles a chunk boundary used to be split apart:
+// the packer decodes escapes per string and drops a trailing backslash, so the
+// wire value came out corrupted (a trailing `\065` became literal digits).
+func TestSplitTXTKeepsEscapeSequencesIntact(t *testing.T) {
+	// 254 a's followed by a `\065` escape: the escape starts at byte 254, so a
+	// naive 255-byte split cuts it in half.
+	value := strings.Repeat("a", 254) + `\065`
+	rr := &dns.TXT{Hdr: dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 3600}, Txt: splitTXT(value)}
+	msg := new(dns.Msg)
+	msg.Answer = []dns.RR{rr}
+	packed, err := msg.Pack()
+	require.NoError(t, err)
+	unpacked := new(dns.Msg)
+	require.NoError(t, unpacked.Unpack(packed))
+	out, ok := unpacked.Answer[0].(*dns.TXT)
+	require.True(t, ok)
+	require.Equal(t, strings.Repeat("a", 254)+"A", strings.Join(out.Txt, ""))
+
+	// When a split is required, the boundary still falls between escapes, and
+	// every packed string stays within 255 wire bytes.
+	value = strings.Repeat("a", 255) + `\065` + strings.Repeat("b", 10)
+	chunks := splitTXT(value)
+	require.Len(t, chunks, 2)
+	rr = &dns.TXT{Hdr: dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 3600}, Txt: chunks}
+	msg = new(dns.Msg)
+	msg.Answer = []dns.RR{rr}
+	packed, err = msg.Pack()
+	require.NoError(t, err)
+	unpacked = new(dns.Msg)
+	require.NoError(t, unpacked.Unpack(packed))
+	out, ok = unpacked.Answer[0].(*dns.TXT)
+	require.True(t, ok)
+	require.Equal(t, strings.Repeat("a", 255)+"A"+strings.Repeat("b", 10), strings.Join(out.Txt, ""))
+	for _, s := range out.Txt {
+		require.LessOrEqual(t, len(s), 255)
+	}
+}
