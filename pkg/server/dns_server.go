@@ -112,10 +112,10 @@ func (h *DNSServer) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 			case dns.TypeSOA:
 				h.handleSOA(domain, m)
 			case dns.TypeTXT:
-				err := h.handleACMETXTChallenge(domain, m)
-				if err != nil {
-					fmt.Printf("handleACMETXTChallenge for zone %s err: %+v\n", domain, err)
-					return
+				// No stored challenge is an empty answer, not a reason to drop the
+				// reply: returning here left the resolver waiting for a timeout.
+				if err := h.handleACMETXTChallenge(domain, m); err != nil {
+					gologger.Debug().Msgf("handleACMETXTChallenge for zone %s: %s\n", domain, err)
 				}
 			case dns.TypeNS:
 				h.handleNS(domain, m)
@@ -649,7 +649,7 @@ func (h *DNSServer) addCustomRecordToMessage(record CustomRecordConfig, zone str
 	switch record.Type {
 	case "A":
 		ip := net.ParseIP(record.Value)
-		if ip == nil {
+		if ip == nil || ip.To4() == nil {
 			return fmt.Errorf("invalid IPv4 address for A record: %s", record.Value)
 		}
 		m.Answer = append(m.Answer, &dns.A{
@@ -683,7 +683,7 @@ func (h *DNSServer) addCustomRecordToMessage(record CustomRecordConfig, zone str
 	case "TXT":
 		m.Answer = append(m.Answer, &dns.TXT{
 			Hdr: dns.RR_Header{Name: zone, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: ttl},
-			Txt: []string{record.Value},
+			Txt: splitTXT(record.Value),
 		})
 	case "NS":
 		m.Answer = append(m.Answer, &dns.NS{
@@ -695,4 +695,20 @@ func (h *DNSServer) addCustomRecordToMessage(record CustomRecordConfig, zone str
 	}
 
 	return nil
+}
+
+// splitTXT splits a TXT value into character-strings of at most 255 bytes, the
+// most one string can carry. A longer single string cannot be packed, which
+// made the whole reply fail to send.
+func splitTXT(value string) []string {
+	const maxChunk = 255
+	if len(value) <= maxChunk {
+		return []string{value}
+	}
+	chunks := make([]string, 0, len(value)/maxChunk+1)
+	for len(value) > maxChunk {
+		chunks = append(chunks, value[:maxChunk])
+		value = value[maxChunk:]
+	}
+	return append(chunks, value)
 }
