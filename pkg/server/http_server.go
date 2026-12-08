@@ -163,14 +163,9 @@ func (h *HTTPServer) logger(handler http.Handler) http.HandlerFunc {
 
 		// if root-tld is enabled stores any interaction towards the main domain
 		if h.options.RootTLD {
-			requestHost := r.Host
-			if host, _, err := net.SplitHostPort(r.Host); err == nil {
-				requestHost = host
-			}
 			for _, domain := range h.options.Domains {
-				if h.options.RootTLD && stringsutil.HasSuffixI(requestHost, domain) {
+				if h.options.RootTLD && hostWithinDomain(r.Host, domain) {
 					ID := domain
-					host, _, _ := net.SplitHostPort(r.RemoteAddr)
 					interaction := &Interaction{
 						Protocol:      httpProtocol(r),
 						UniqueID:      r.Host,
@@ -271,7 +266,7 @@ func extractServerDomain(h *HTTPServer, req *http.Request) string {
 	if len(h.options.Domains) > 0 {
 		// attempts to extract the domain name from host header
 		for _, configuredDomain := range h.options.Domains {
-			if stringsutil.HasSuffixI(req.Host, configuredDomain) {
+			if hostWithinDomain(req.Host, configuredDomain) {
 				domain = configuredDomain
 				break
 			}
@@ -331,11 +326,11 @@ func (h *HTTPServer) defaultHandler(w http.ResponseWriter, req *http.Request) {
 	} else if strings.EqualFold(req.URL.Path, "/robots.txt") {
 		_, _ = fmt.Fprintf(w, "User-agent: *\nDisallow: / # %s", reflection)
 	} else if stringsutil.HasSuffixI(req.URL.Path, ".json") {
-		_, _ = fmt.Fprintf(w, "{\"data\":\"%s\"}", reflection)
 		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, "{\"data\":\"%s\"}", reflection)
 	} else if stringsutil.HasSuffixI(req.URL.Path, ".xml") {
-		_, _ = fmt.Fprintf(w, "<data>%s</data>", reflection)
 		w.Header().Set("Content-Type", "application/xml")
+		_, _ = fmt.Fprintf(w, "<data>%s</data>", reflection)
 	} else {
 		if h.options.DynamicResp && (len(req.URL.Query()) > 0 || stringsutil.HasPrefixI(req.URL.Path, "/b64_body:")) {
 			writeResponseFromDynamicRequest(w, req)
@@ -390,9 +385,6 @@ func writeStatusParam(w http.ResponseWriter, status string) {
 func writeResponseFromDynamicRequest(w http.ResponseWriter, req *http.Request) {
 	values := req.URL.Query()
 
-	if decoded := decodeB64BodyPath(req.URL.Path); decoded != nil {
-		_, _ = w.Write(decoded)
-	}
 	if headers := values["header"]; len(headers) > 0 {
 		for _, header := range headers {
 			if headerParts := strings.SplitN(header, ":", 2); len(headerParts) == 2 {
@@ -406,6 +398,11 @@ func writeResponseFromDynamicRequest(w http.ResponseWriter, req *http.Request) {
 	}
 	if status := values.Get("status"); status != "" {
 		writeStatusParam(w, status)
+	}
+	// The path body goes first, but only after the status and headers, because
+	// the first write commits an implicit 200 and the headers set so far.
+	if decoded := decodeB64BodyPath(req.URL.Path); decoded != nil {
+		_, _ = w.Write(decoded)
 	}
 	if body := values.Get("body"); body != "" {
 		_, _ = w.Write([]byte(body))

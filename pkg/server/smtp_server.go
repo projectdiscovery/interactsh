@@ -8,7 +8,6 @@ import (
 
 	"github.com/emersion/go-smtp"
 	"github.com/projectdiscovery/gologger"
-	stringsutil "github.com/projectdiscovery/utils/strings"
 )
 
 // SMTPServer is a smtp server instance that listens both
@@ -81,10 +80,11 @@ func (h *SMTPServer) storeSMTPRecipients(remoteAddr net.Addr, from, rawRequest s
 	if h.options.RootTLD {
 		for _, addr := range recipients {
 			for _, domain := range h.options.Domains {
-				if !stringsutil.HasSuffixI(addr, domain) {
+				at := strings.LastIndex(addr, "@")
+				if at < 0 || !hostWithinDomain(addr[at+1:], domain) {
 					continue
 				}
-				address := addr[strings.LastIndex(addr, "@"):]
+				address := addr[at:]
 				h.options.storeRootTLDInteraction(&Interaction{
 					Protocol:      "smtp",
 					UniqueID:      address,
