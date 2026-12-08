@@ -39,7 +39,7 @@ type StorageDB struct {
 	// cannot rely on the cache alone. An id is dropped again only when the
 	// cache reports the removal of that exact registration.
 	registeredMu sync.Mutex
-	registered   map[string]*CorrelationData
+	registered   map[string]*registeredEntry
 }
 
 // New creates a new storage instance for interactsh data.
@@ -47,7 +47,7 @@ func New(options *Options) (*StorageDB, error) {
 	if options.MaxSharedInteractions <= 0 {
 		options.MaxSharedInteractions = defaultMaxSharedInteractions
 	}
-	storageDB := &StorageDB{Options: options, registered: map[string]*CorrelationData{}}
+	storageDB := &StorageDB{Options: options, registered: map[string]*registeredEntry{}}
 	cacheOptions := []cache.Option{
 		cache.WithMaximumSize(options.MaxSize),
 	}
@@ -95,7 +95,7 @@ func (s *StorageDB) onCacheRemoval(key cache.Key, value cache.Value) {
 	// recorded: a stale removal event must not clobber a re-registration.
 	if cd, isCorrelation := value.(*CorrelationData); isCorrelation {
 		s.registeredMu.Lock()
-		if cur, ok := s.registered[k]; ok && cur == cd {
+		if cur, ok := s.registered[k]; ok && cur.data == cd {
 			delete(s.registered, k)
 		}
 		s.registeredMu.Unlock()
@@ -132,6 +132,15 @@ func (s *StorageDB) GetCacheMetrics() (*CacheMetrics, error) {
 	return cacheMetrics, nil
 }
 
+// registeredEntry records when an id was registered so a cache miss can tell
+// an expired registration (re-register is the client restoring its session)
+// from a fresh one whose insertion is still queued at capacity (re-register
+// would be a duplicate).
+type registeredEntry struct {
+	data *CorrelationData
+	at   time.Time
+}
+
 // SetIDPublicKey sets the correlation ID and publicKey into the cache for further operations.
 func (s *StorageDB) SetIDPublicKey(correlationID, secretKey, publicKey string) error {
 	s.registerMu.Lock()
@@ -144,7 +153,15 @@ func (s *StorageDB) SetIDPublicKey(correlationID, secretKey, publicKey string) e
 	// capacity a cache Put only queues the insertion, so a cache miss here
 	// does not prove the id is free.
 	s.registeredMu.Lock()
-	_, taken := s.registered[correlationID]
+	entry, taken := s.registered[correlationID]
+	if taken && s.Options.EvictionTTL > 0 && time.Since(entry.at) > s.Options.EvictionTTL {
+		// Stale registration whose expiry the cache has already decided (the
+		// GetIfPresent above missed) but whose removal event has not run yet.
+		// This is the client re-registering its own evicted session; the
+		// registered map must not outlive the cache.
+		delete(s.registered, correlationID)
+		taken = false
+	}
 	s.registeredMu.Unlock()
 	if found || taken {
 		return errors.New("correlation-id provided already exists")
@@ -177,7 +194,7 @@ func (s *StorageDB) SetIDPublicKey(correlationID, secretKey, publicKey string) e
 	// Record the registration before the cache Put so a competing caller sees
 	// it even while the insertion is still queued at capacity.
 	s.registeredMu.Lock()
-	s.registered[correlationID] = data
+	s.registered[correlationID] = &registeredEntry{data: data, at: time.Now()}
 	s.registeredMu.Unlock()
 	s.cache.Put(correlationID, data)
 	return nil

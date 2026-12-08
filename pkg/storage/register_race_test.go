@@ -141,3 +141,23 @@ func TestSetIDPublicKeyReRegistrationRefreshesSlidingExpiry(t *testing.T) {
 	_, found := mem.cache.GetIfPresent("keepalive")
 	require.True(t, found, "session expired despite keep-alive re-registrations")
 }
+
+func TestSetIDPublicKeyReRegisterAfterExpiry(t *testing.T) {
+	mem, err := New(&Options{EvictionTTL: 300 * time.Millisecond, EvictionStrategy: EvictionStrategySliding})
+	require.NoError(t, err)
+
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	der, err := x509.MarshalPKIXPublicKey(priv.Public())
+	require.NoError(t, err)
+	pub := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: der}))
+
+	require.NoError(t, mem.SetIDPublicKey("abc", "secret", pub))
+	time.Sleep(time.Second)
+	// The session expired and the cache no longer has the id; the client
+	// re-registering its own evicted id must be accepted.
+	require.NoError(t, mem.SetIDPublicKey("abc", "secret", pub), "re-registration after expiry must succeed")
+
+	// A fresh id whose insertion is queued must still reject a duplicate.
+	require.Error(t, mem.SetIDPublicKey("abc", "secret", pub), "duplicate registration must still be rejected")
+}
