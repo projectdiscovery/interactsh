@@ -136,16 +136,17 @@ func (s *StorageDB) GetCacheMetrics() (*CacheMetrics, error) {
 func (s *StorageDB) SetIDPublicKey(correlationID, secretKey, publicKey string) error {
 	s.registerMu.Lock()
 	defer s.registerMu.Unlock()
-	// If we already have this correlation ID, return. The synchronous
-	// registered map is authoritative: at capacity a cache Put only queues
-	// the insertion, so a cache miss here does not prove the id is free.
+	// Refresh the cache entry first: with sliding expiry a keep-alive
+	// re-registration is what keeps the session alive, and a cache hit must
+	// record the access before the duplicate is rejected.
+	_, found := s.cache.GetIfPresent(correlationID)
+	// The synchronous registered map stays authoritative on a cache miss: at
+	// capacity a cache Put only queues the insertion, so a cache miss here
+	// does not prove the id is free.
 	s.registeredMu.Lock()
 	_, taken := s.registered[correlationID]
 	s.registeredMu.Unlock()
-	if taken {
-		return errors.New("correlation-id provided already exists")
-	}
-	if _, found := s.cache.GetIfPresent(correlationID); found {
+	if found || taken {
 		return errors.New("correlation-id provided already exists")
 	}
 	publicKeyData, err := ParseB64RSAPublicKeyFromPEM(publicKey)

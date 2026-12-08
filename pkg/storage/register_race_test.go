@@ -117,3 +117,27 @@ func TestSetIDPublicKeyAtCapacityHasOneWinner(t *testing.T) {
 	wg.Wait()
 	require.EqualValues(t, 1, wins, "exactly one registration must win at capacity")
 }
+
+// With sliding expiry, a keep-alive re-registration (a duplicate) must still
+// refresh the entry's access time, or a client that only keeps the session
+// alive loses it when the first TTL elapses.
+func TestSetIDPublicKeyReRegistrationRefreshesSlidingExpiry(t *testing.T) {
+	mem, err := New(&Options{EvictionTTL: 400 * time.Millisecond, EvictionStrategy: EvictionStrategySliding})
+	require.NoError(t, err)
+
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	der, err := x509.MarshalPKIXPublicKey(priv.Public())
+	require.NoError(t, err)
+	pub := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: der}))
+
+	require.NoError(t, mem.SetIDPublicKey("keepalive", "secret", pub))
+	for i := 0; i < 6; i++ {
+		time.Sleep(150 * time.Millisecond)
+		require.Error(t, mem.SetIDPublicKey("keepalive", "secret", pub), "duplicate registration must be rejected")
+	}
+	// 900ms after the first registration with a 400ms TTL: still here only if
+	// each re-registration refreshed the entry.
+	_, found := mem.cache.GetIfPresent("keepalive")
+	require.True(t, found, "session expired despite keep-alive re-registrations")
+}
