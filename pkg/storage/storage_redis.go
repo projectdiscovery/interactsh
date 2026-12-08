@@ -184,14 +184,6 @@ func (s *StorageRedis) GetCacheMetrics() (*CacheMetrics, error) {
 // StorageDB behaviour after cache eviction + session restore.
 func (s *StorageRedis) SetIDPublicKey(correlationID, secretKey, publicKey string) error {
 	ctx := context.Background()
-	exists, err := s.client.Exists(ctx, s.metaKey(correlationID)).Result()
-	if err != nil {
-		return fmt.Errorf("redis exists check failed: %w", err)
-	}
-	if exists > 0 {
-		return errors.New("correlation-id provided already exists")
-	}
-
 	pub, err := ParseB64RSAPublicKeyFromPEM(publicKey)
 	if err != nil {
 		return fmt.Errorf("could not read public key: %w", err)
@@ -206,19 +198,40 @@ func (s *StorageRedis) SetIDPublicKey(correlationID, secretKey, publicKey string
 	}
 	aesKeyEnc := base64.StdEncoding.EncodeToString(ciphertext)
 
-	pipe := s.client.TxPipeline()
-	// clear any stale per-id keyspace before re-registering
-	pipe.Del(ctx, s.metaKey(correlationID), s.dataKey(correlationID), s.consumersKey(correlationID))
-	pipe.HSet(ctx, s.metaKey(correlationID), map[string]any{
-		"secret":      secretKey,
-		"aes_key":     aesKey,
-		"aes_key_enc": aesKeyEnc,
-	})
-	s.applyWriteTTL(ctx, pipe, s.metaKey(correlationID))
-	if _, err := pipe.Exec(ctx); err != nil {
+	metaKey := s.metaKey(correlationID)
+	errExists := errors.New("correlation-id provided already exists")
+	// WATCH makes the existence check and the write one step: if another
+	// registration of the same id lands in between, EXEC fails instead of the
+	// second caller overwriting the first caller's secret and AES key.
+	err = s.client.Watch(ctx, func(tx *redis.Tx) error {
+		exists, err := tx.Exists(ctx, metaKey).Result()
+		if err != nil {
+			return fmt.Errorf("redis exists check failed: %w", err)
+		}
+		if exists > 0 {
+			return errExists
+		}
+		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+			// clear any stale per-id keyspace before re-registering
+			pipe.Del(ctx, metaKey, s.dataKey(correlationID), s.consumersKey(correlationID))
+			pipe.HSet(ctx, metaKey, map[string]any{
+				"secret":      secretKey,
+				"aes_key":     aesKey,
+				"aes_key_enc": aesKeyEnc,
+			})
+			s.applyWriteTTL(ctx, pipe, metaKey)
+			return nil
+		})
+		return err
+	}, metaKey)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, errExists), errors.Is(err, redis.TxFailedErr):
+		return errExists
+	default:
 		return fmt.Errorf("redis register failed: %w", err)
 	}
-	return nil
 }
 
 // SetID registers a correlation id without an associated public key.

@@ -50,3 +50,35 @@ func TestSetIDPublicKeyConcurrentRegistrationHasOneWinner(t *testing.T) {
 		require.EqualValues(t, 1, atomic.LoadInt32(&wins), "round %d: several callers registered the same correlation id", round)
 	}
 }
+
+func TestRedisSetIDPublicKeyConcurrentRegistrationHasOneWinner(t *testing.T) {
+	store, teardown := newTestRedisStorage(t)
+	defer teardown()
+
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	der, err := x509.MarshalPKIXPublicKey(priv.Public())
+	require.NoError(t, err)
+	pub := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: der}))
+
+	for round := 0; round < 20; round++ {
+		id := fmt.Sprintf("corr%016d", round)
+		const callers = 16
+		var wins int32
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := 0; i < callers; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				if err := store.SetIDPublicKey(id, fmt.Sprintf("secret-%d", i), pub); err == nil {
+					atomic.AddInt32(&wins, 1)
+				}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		require.EqualValues(t, 1, atomic.LoadInt32(&wins), "round %d: several callers registered the same correlation id", round)
+	}
+}
