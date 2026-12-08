@@ -208,9 +208,11 @@ func TestOnCacheRemovalPublishesPendingReRegistration(t *testing.T) {
 	mem.registeredMu.Unlock()
 	require.True(t, ok, "pending replacement not recorded")
 	require.Same(t, newData, entry.data)
-	v, found := mem.cache.GetIfPresent("abc")
-	require.True(t, found, "pending replacement not published to the cache")
-	require.Same(t, newData, v.(*CorrelationData))
+	// The cache publish is detached from the event worker; wait for it.
+	require.Eventually(t, func() bool {
+		v, found := mem.cache.GetIfPresent("abc")
+		return found && v.(*CorrelationData) == newData
+	}, 2*time.Second, time.Millisecond, "pending replacement not published to the cache")
 }
 
 // A concurrent registration during the removal callback's handoff must not
@@ -239,9 +241,12 @@ func TestOnCacheRemovalHandoffRejectsConcurrentRegistration(t *testing.T) {
 		entry, ok := mem.registered["abc"]
 		mem.registeredMu.Unlock()
 		require.True(t, ok, "no registration recorded")
-		v, found := mem.cache.GetIfPresent("abc")
-		require.True(t, found, "no session in cache")
-		require.Same(t, entry.data, v.(*CorrelationData), "map and cache disagree on the winner")
+		// The cache publish may be detached; wait for it, then the map and
+		// the cache must agree on the single winner.
+		require.Eventually(t, func() bool {
+			v, found := mem.cache.GetIfPresent("abc")
+			return found && v.(*CorrelationData) == entry.data
+		}, 2*time.Second, time.Millisecond, "map and cache disagree on the winner")
 		if err == nil {
 			// The direct registration won; it must be the recorded one.
 			require.NotSame(t, pendingData, entry.data)

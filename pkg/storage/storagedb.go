@@ -119,7 +119,12 @@ func (s *StorageDB) onCacheRemoval(key cache.Key, value cache.Value) {
 		}
 		s.registeredMu.Unlock()
 		if pending {
-			s.cache.Put(k, data)
+			// Never Put from the cache's event worker: the events channel
+			// (64 entries) can fill under polling load and a blocked send
+			// would deadlock the worker. The expired entry is already out of
+			// the store at this point, so a detached Put lands on a fresh
+			// slot.
+			go s.cache.Put(k, data)
 		}
 	}
 	if s.Options.UseDisk() && s.db != nil {
