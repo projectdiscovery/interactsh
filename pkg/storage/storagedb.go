@@ -33,6 +33,13 @@ type StorageDB struct {
 	// registerMu makes "id is free" and "store the id" one step, so two
 	// concurrent registrations of the same correlation id cannot both win.
 	registerMu sync.Mutex
+	// registered tracks the ids handed out by SetIDPublicKey. The cache does
+	// not make a new entry visible synchronously when it is at capacity (the
+	// insertion is queued for its policy worker), so the registration check
+	// cannot rely on the cache alone. An id is dropped again only when the
+	// cache reports the removal of that exact registration.
+	registeredMu sync.Mutex
+	registered   map[string]*CorrelationData
 }
 
 // New creates a new storage instance for interactsh data.
@@ -40,7 +47,7 @@ func New(options *Options) (*StorageDB, error) {
 	if options.MaxSharedInteractions <= 0 {
 		options.MaxSharedInteractions = defaultMaxSharedInteractions
 	}
-	storageDB := &StorageDB{Options: options}
+	storageDB := &StorageDB{Options: options, registered: map[string]*CorrelationData{}}
 	cacheOptions := []cache.Option{
 		cache.WithMaximumSize(options.MaxSize),
 	}
@@ -84,6 +91,15 @@ func (s *StorageDB) onCacheRemoval(key cache.Key, value cache.Value) {
 	if !ok {
 		return
 	}
+	// Forget the registration, but only if the removed value is the one we
+	// recorded: a stale removal event must not clobber a re-registration.
+	if cd, isCorrelation := value.(*CorrelationData); isCorrelation {
+		s.registeredMu.Lock()
+		if cur, ok := s.registered[k]; ok && cur == cd {
+			delete(s.registered, k)
+		}
+		s.registeredMu.Unlock()
+	}
 	if s.Options.UseDisk() && s.db != nil {
 		_ = s.db.Delete([]byte(k), &opt.WriteOptions{})
 	}
@@ -120,9 +136,16 @@ func (s *StorageDB) GetCacheMetrics() (*CacheMetrics, error) {
 func (s *StorageDB) SetIDPublicKey(correlationID, secretKey, publicKey string) error {
 	s.registerMu.Lock()
 	defer s.registerMu.Unlock()
-	// If we already have this correlation ID, return.
-	_, found := s.cache.GetIfPresent(correlationID)
-	if found {
+	// If we already have this correlation ID, return. The synchronous
+	// registered map is authoritative: at capacity a cache Put only queues
+	// the insertion, so a cache miss here does not prove the id is free.
+	s.registeredMu.Lock()
+	_, taken := s.registered[correlationID]
+	s.registeredMu.Unlock()
+	if taken {
+		return errors.New("correlation-id provided already exists")
+	}
+	if _, found := s.cache.GetIfPresent(correlationID); found {
 		return errors.New("correlation-id provided already exists")
 	}
 	publicKeyData, err := ParseB64RSAPublicKeyFromPEM(publicKey)
@@ -150,6 +173,11 @@ func (s *StorageDB) SetIDPublicKey(correlationID, secretKey, publicKey string) e
 	if s.Options.UseDisk() {
 		_ = s.db.Delete([]byte(correlationID), nil)
 	}
+	// Record the registration before the cache Put so a competing caller sees
+	// it even while the insertion is still queued at capacity.
+	s.registeredMu.Lock()
+	s.registered[correlationID] = data
+	s.registeredMu.Unlock()
 	s.cache.Put(correlationID, data)
 	return nil
 }
