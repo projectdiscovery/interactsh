@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/goburrow/cache"
@@ -29,6 +30,9 @@ type StorageDB struct {
 	cache   cache.Cache
 	db      *leveldb.DB
 	dbpath  string
+	// registerMu makes "id is free" and "store the id" one step, so two
+	// concurrent registrations of the same correlation id cannot both win.
+	registerMu sync.Mutex
 }
 
 // New creates a new storage instance for interactsh data.
@@ -114,6 +118,8 @@ func (s *StorageDB) GetCacheMetrics() (*CacheMetrics, error) {
 
 // SetIDPublicKey sets the correlation ID and publicKey into the cache for further operations.
 func (s *StorageDB) SetIDPublicKey(correlationID, secretKey, publicKey string) error {
+	s.registerMu.Lock()
+	defer s.registerMu.Unlock()
 	// If we already have this correlation ID, return.
 	_, found := s.cache.GetIfPresent(correlationID)
 	if found {
