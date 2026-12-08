@@ -738,7 +738,9 @@ func (c *Client) performRegistration(serverURL string, payload []byte) error {
 		c.capabilities.Store(response.Capabilities)
 	}
 
-	c.State.Store(Idle)
+	// only a client that has no state yet starts idle; a later re-registration
+	// (keep-alive) must not undo Polling or Closed
+	c.State.CompareAndSwap(nil, Idle)
 
 	return nil
 }
@@ -833,7 +835,7 @@ func (c *Client) SaveSessionTo(filename string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filename, data, os.ModePerm)
+	return os.WriteFile(filename, data, 0o600)
 }
 
 // newAnonymousCorrelationID returns an xid-formatted correlation id that
