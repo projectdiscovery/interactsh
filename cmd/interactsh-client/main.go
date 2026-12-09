@@ -299,7 +299,7 @@ func main() {
 					writeOutput(outputFile, builder)
 				}
 			}
-		} else {
+		} else if protocolSelected(cliOptions, interaction.Protocol) {
 			b, err := json.Marshal(interaction)
 			if err != nil {
 				gologger.Error().Msgf("Could not marshal json output: %s\n", err)
@@ -473,4 +473,24 @@ func writeLines(path string, lines []string) error {
 		b.WriteString("\n")
 	}
 	return os.WriteFile(path, []byte(b.String()), 0644)
+}
+
+// protocolSelected reports whether an interaction of the given protocol
+// passes the -dns-only, -http-only and -smtp-only flags. It mirrors the text
+// output: with no flag every protocol is shown, otherwise only the protocols
+// named by a flag are, and the other protocols (ftp, ldap, smb, responder)
+// are hidden.
+func protocolSelected(opts *options.CLIClientOptions, protocol string) bool {
+	if !opts.DNSOnly && !opts.HTTPOnly && !opts.SmtpOnly {
+		return true
+	}
+	switch protocol {
+	case "dns":
+		return opts.DNSOnly
+	case "http", "https":
+		return opts.HTTPOnly
+	case "smtp":
+		return opts.SmtpOnly
+	}
+	return false
 }
