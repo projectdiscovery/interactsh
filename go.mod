@@ -19,9 +19,9 @@ require (
 	github.com/pkg/errors v0.9.1
 	github.com/projectdiscovery/asnmap v1.2.0
 	github.com/projectdiscovery/goflags v0.2.3
-	github.com/projectdiscovery/goimpacket v0.1.0
+	github.com/projectdiscovery/goimpacket v0.1.1-0.20261104085503-b980638a906e
 	github.com/projectdiscovery/gologger v1.1.77
-	github.com/projectdiscovery/ldapserver v1.0.2-0.20261110064013-dacaa6c31cfe
+	github.com/projectdiscovery/ldapserver v1.0.2-0.20261209214238-5250934e2f1d
 	github.com/projectdiscovery/retryabledns v1.0.121
 	github.com/projectdiscovery/retryablehttp-go v1.3.37
 	github.com/projectdiscovery/utils v0.11.17
