@@ -122,7 +122,7 @@ func (ldapServer *LDAPServer) handleSearch(w ldap.ResponseWriter, m *ldap.Messag
 const maxLDAPSearchInteractions = 16
 
 // handleSearchInteractions records an interaction for each distinct
-// correlation id in baseDN, up to maxLDAPSearchInteractions.
+// (unique id, full id) pair in baseDN, up to maxLDAPSearchInteractions.
 func (ldapServer *LDAPServer) handleSearchInteractions(baseDN, reqString, host string) {
 	type match struct{ uniqueID, fullID string }
 	seen := make(map[match]struct{})

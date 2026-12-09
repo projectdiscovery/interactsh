@@ -1,8 +1,12 @@
 package server
 
 import (
+	"io"
+	"net"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -48,4 +52,191 @@ func TestLDAPSearchRepeatedIDStoredOnce(t *testing.T) {
 	server, stored := newTestLDAPServer(t)
 	server.handleSearchInteractions(strings.Repeat("cn=d82ybn,", 100), "Type=Search\n", "127.0.0.1:1")
 	require.Equal(t, 1, stored())
+}
+
+type readyListener struct {
+	net.Listener
+	once  sync.Once
+	ready chan struct{}
+}
+
+func (l *readyListener) Accept() (net.Conn, error) {
+	l.once.Do(func() { close(l.ready) })
+	return l.Listener.Accept()
+}
+
+func startTestLDAPServer(t *testing.T) (string, func() int) {
+	t.Helper()
+	store := newTestStorage(t)
+	registerTestKey(t, store, "d82")
+	srv, err := NewLDAPServer(&Options{
+		Storage:                  store,
+		CorrelationIdLength:      3,
+		CorrelationIdNonceLength: 3,
+		Stats:                    &Metrics{},
+	}, false)
+	require.NoError(t, err)
+
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	ln := &readyListener{Listener: rawLn, ready: make(chan struct{})}
+
+	go func() {
+		_ = srv.server.Serve(ln)
+	}()
+	<-ln.ready
+	t.Cleanup(func() {
+		srv.server.Stop()
+	})
+
+	stored := func() int {
+		interactions, _, err := store.GetInteractions("d82", "secret")
+		require.NoError(t, err)
+		return len(interactions)
+	}
+	return rawLn.Addr().String(), stored
+}
+
+func berHeader(tag byte, length int) []byte {
+	switch {
+	case length < 0x80:
+		return []byte{tag, byte(length)}
+	case length < 0x100:
+		return []byte{tag, 0x81, byte(length)}
+	case length < 0x10000:
+		return []byte{tag, 0x82, byte(length >> 8), byte(length)}
+	default:
+		return []byte{tag, 0x83, byte(length >> 16), byte(length >> 8), byte(length)}
+	}
+}
+
+func berTLV(tag byte, value []byte) []byte {
+	return append(berHeader(tag, len(value)), value...)
+}
+
+func ldapSearchRequest(msgID byte, baseDN string, filter []byte) []byte {
+	var req []byte
+	req = append(req, berTLV(0x04, []byte(baseDN))...)             // baseObject
+	req = append(req, 0x0a, 0x01, 0x00, 0x0a, 0x01, 0x00)          // scope, derefAliases
+	req = append(req, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00)          // sizeLimit, timeLimit
+	req = append(req, 0x01, 0x01, 0x00)                            // typesOnly
+	req = append(req, filter...)                                   // filter
+	req = append(req, 0x30, 0x00)                                  // attributes
+	msg := append([]byte{0x02, 0x01, msgID}, berTLV(0x63, req)...) // LDAPMessage
+	return berTLV(0x30, msg)
+}
+
+func nestedLDAPFilter(tag byte, depth int, inner []byte) []byte {
+	headers := make([][]byte, 0, depth)
+	size := len(inner)
+	for i := 0; i < depth; i++ {
+		h := berHeader(tag, size)
+		headers = append(headers, h)
+		size += len(h)
+	}
+	out := make([]byte, 0, size)
+	for i := len(headers) - 1; i >= 0; i-- {
+		out = append(out, headers[i]...)
+	}
+	return append(out, inner...)
+}
+
+func readLDAPBERPacket(t *testing.T, conn net.Conn) []byte {
+	t.Helper()
+	var hdr [2]byte
+	_, err := io.ReadFull(conn, hdr[:])
+	require.NoError(t, err)
+	require.Equal(t, byte(0x30), hdr[0])
+
+	length := int(hdr[1])
+	var lenBytes []byte
+	if hdr[1]&0x80 != 0 {
+		n := int(hdr[1] & 0x7f)
+		require.Greater(t, n, 0)
+		require.LessOrEqual(t, n, 4)
+		lenBytes = make([]byte, n)
+		_, err = io.ReadFull(conn, lenBytes)
+		require.NoError(t, err)
+		length = 0
+		for _, b := range lenBytes {
+			length = (length << 8) | int(b)
+		}
+	}
+
+	body := make([]byte, length)
+	_, err = io.ReadFull(conn, body)
+	require.NoError(t, err)
+
+	packet := make([]byte, 0, 2+len(lenBytes)+len(body))
+	packet = append(packet, hdr[:]...)
+	packet = append(packet, lenBytes...)
+	return append(packet, body...)
+}
+
+// A search with a base DN larger than 4 KiB must be accepted end-to-end and
+// record its registered correlation id.
+func TestLDAPSearchLargeBaseDNOverListener(t *testing.T) {
+	addr, stored := startTestLDAPServer(t)
+
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+
+	baseDN := strings.Repeat("ou=pad,", 700) + "cn=d82ybn,dc=example,dc=com"
+	require.Greater(t, len(baseDN), 4096)
+
+	req := ldapSearchRequest(1, baseDN, berTLV(0x87, []byte("cn")))
+	_, err = conn.Write(req)
+	require.NoError(t, err)
+
+	// Expect SearchResultEntry followed by SearchResultDone.
+	_ = readLDAPBERPacket(t, conn)
+	_ = readLDAPBERPacket(t, conn)
+
+	require.Eventually(t, func() bool {
+		return stored() == 1
+	}, 2*time.Second, 10*time.Millisecond)
+}
+
+// Deeply nested filters must be rejected quickly without stalling the server.
+func TestLDAPSearchDeepNestedFilterFailsFast(t *testing.T) {
+	addr, stored := startTestLDAPServer(t)
+
+	cases := []struct {
+		name  string
+		tag   byte
+		inner []byte
+	}{
+		{name: "not-invalid", tag: 0xa2, inner: []byte{0x8f, 0x00}},
+		{name: "not-valid", tag: 0xa2, inner: berTLV(0x87, []byte("cn"))},
+		{name: "and-invalid", tag: 0xa0, inner: []byte{0x8f, 0x00}},
+		{name: "or-invalid", tag: 0xa1, inner: []byte{0x8f, 0x00}},
+	}
+
+	const depth = 16409 // ~64 KiB message; took tens of seconds without a depth cap
+	plainSearch := ldapSearchRequest(2, "dc=example,dc=com", berTLV(0x87, []byte("cn")))
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+			require.NoError(t, err)
+			defer func() { _ = conn.Close() }()
+			require.NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
+
+			deepSearch := ldapSearchRequest(1, "cn=d82ybn,dc=example,dc=com", nestedLDAPFilter(tc.tag, depth, tc.inner))
+			start := time.Now()
+			_, err = conn.Write(deepSearch)
+			require.NoError(t, err)
+			_, err = conn.Write(plainSearch)
+			require.NoError(t, err)
+
+			// The deeply nested search is dropped on decode; the follow-up plain
+			// search must still be answered promptly.
+			_ = readLDAPBERPacket(t, conn)
+			_ = readLDAPBERPacket(t, conn)
+			require.Less(t, time.Since(start), 2*time.Second)
+			require.Equal(t, 0, stored())
+		})
+	}
 }
