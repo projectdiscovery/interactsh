@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/projectdiscovery/interactsh/pkg/options"
 	"github.com/stretchr/testify/require"
 )
 
@@ -88,4 +89,27 @@ func TestWriteLines(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, strings.Join(fileURLs, "\n")+"\n", string(gotURLs))
 	})
+}
+
+func TestProtocolSelected(t *testing.T) {
+	all := []string{"dns", "http", "https", "smtp", "ftp", "ldap", "smb", "responder"}
+	cases := []struct {
+		name string
+		opts options.CLIClientOptions
+		want map[string]bool
+	}{
+		{"no flag", options.CLIClientOptions{}, map[string]bool{"dns": true, "http": true, "https": true, "smtp": true, "ftp": true, "ldap": true, "smb": true, "responder": true}},
+		{"dns-only", options.CLIClientOptions{DNSOnly: true}, map[string]bool{"dns": true}},
+		{"http-only", options.CLIClientOptions{HTTPOnly: true}, map[string]bool{"http": true, "https": true}},
+		{"smtp-only", options.CLIClientOptions{SmtpOnly: true}, map[string]bool{"smtp": true}},
+		{"dns and smtp", options.CLIClientOptions{DNSOnly: true, SmtpOnly: true}, map[string]bool{"dns": true, "smtp": true}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := tc.opts
+			for _, protocol := range all {
+				require.Equal(t, tc.want[protocol], protocolSelected(&opts, protocol), protocol)
+			}
+		})
+	}
 }
