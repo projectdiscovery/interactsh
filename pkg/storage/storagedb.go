@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/goburrow/cache"
@@ -29,6 +30,27 @@ type StorageDB struct {
 	cache   cache.Cache
 	db      *leveldb.DB
 	dbpath  string
+	// registerMu makes "id is free" and "store the id" one step, so two
+	// concurrent registrations of the same correlation id cannot both win.
+	registerMu sync.Mutex
+	// registered tracks the ids handed out by SetIDPublicKey. The cache does
+	// not make a new entry visible synchronously when it is at capacity (the
+	// insertion is queued for its policy worker), so the registration check
+	// cannot rely on the cache alone. An id is dropped again only when the
+	// cache reports the removal of that exact registration.
+	registeredMu sync.Mutex
+	registered   map[string]*registeredEntry
+	// pendingReReg holds re-registrations of expired ids whose cache entry
+	// removal has not completed yet. Publishing the replacement before the
+	// removal runs lands it on the doomed cache entry (goburrow/cache reuses
+	// the slot for Put and the queued delete then drops the new value), so
+	// the removal callback completes the publish.
+	pendingMu    sync.Mutex
+	pendingReReg map[string]*CorrelationData
+	// publishing holds ids whose promoted registration is recorded in
+	// registered but whose cache insert has not completed yet. Such an id
+	// cannot be expired, so the stale check must not treat it as expired.
+	publishing map[string]struct{}
 }
 
 // New creates a new storage instance for interactsh data.
@@ -36,7 +58,7 @@ func New(options *Options) (*StorageDB, error) {
 	if options.MaxSharedInteractions <= 0 {
 		options.MaxSharedInteractions = defaultMaxSharedInteractions
 	}
-	storageDB := &StorageDB{Options: options}
+	storageDB := &StorageDB{Options: options, registered: map[string]*registeredEntry{}, pendingReReg: map[string]*CorrelationData{}, publishing: map[string]struct{}{}}
 	cacheOptions := []cache.Option{
 		cache.WithMaximumSize(options.MaxSize),
 	}
@@ -80,8 +102,46 @@ func (s *StorageDB) onCacheRemoval(key cache.Key, value cache.Value) {
 	if !ok {
 		return
 	}
+	// Forget the registration, but only if the removed value is the one we
+	// recorded: a stale removal event must not clobber a re-registration.
+	var replacement *CorrelationData
+	if cd, isCorrelation := value.(*CorrelationData); isCorrelation {
+		s.registeredMu.Lock()
+		if cur, ok := s.registered[k]; ok && cur.data == cd {
+			delete(s.registered, k)
+		}
+		// The handoff from pendingReReg to registered stays inside
+		// registeredMu so a concurrent SetIDPublicKey either sees the id as
+		// taken or publishes first; it can never slip into the gap.
+		s.pendingMu.Lock()
+		data, pending := s.pendingReReg[k]
+		delete(s.pendingReReg, k)
+		s.pendingMu.Unlock()
+		if pending {
+			// The expired entry is really gone now; publishing the
+			// replacement earlier would have reused the doomed slot.
+			s.registered[k] = &registeredEntry{data: data, at: time.Now()}
+			s.publishing[k] = struct{}{}
+			replacement = data
+		}
+		s.registeredMu.Unlock()
+	}
 	if s.Options.UseDisk() && s.db != nil {
 		_ = s.db.Delete([]byte(k), &opt.WriteOptions{})
+	}
+	if replacement != nil {
+		// Publish only after the predecessor's disk cleanup: an interaction
+		// written for the replacement must not be removed by it. Never Put
+		// from the cache's event worker either: the events channel (64
+		// entries) can fill under polling load and a blocked send would
+		// deadlock the worker. The expired entry is out of the store, so a
+		// detached Put lands on a fresh slot.
+		go func() {
+			s.cache.Put(k, replacement)
+			s.registeredMu.Lock()
+			delete(s.publishing, k)
+			s.registeredMu.Unlock()
+		}()
 	}
 	cd, _ := value.(*CorrelationData)
 	// Only fire for client sessions (entries with a SecretKey),
@@ -112,11 +172,46 @@ func (s *StorageDB) GetCacheMetrics() (*CacheMetrics, error) {
 	return cacheMetrics, nil
 }
 
+// registeredEntry records when an id was registered so a cache miss can tell
+// an expired registration (re-register is the client restoring its session)
+// from a fresh one whose insertion is still queued at capacity (re-register
+// would be a duplicate).
+type registeredEntry struct {
+	data *CorrelationData
+	at   time.Time
+}
+
 // SetIDPublicKey sets the correlation ID and publicKey into the cache for further operations.
 func (s *StorageDB) SetIDPublicKey(correlationID, secretKey, publicKey string) error {
-	// If we already have this correlation ID, return.
+	s.registerMu.Lock()
+	defer s.registerMu.Unlock()
+	// Refresh the cache entry first: with sliding expiry a keep-alive
+	// re-registration is what keeps the session alive, and a cache hit must
+	// record the access before the duplicate is rejected.
 	_, found := s.cache.GetIfPresent(correlationID)
-	if found {
+	// The synchronous registered map stays authoritative on a cache miss: at
+	// capacity a cache Put only queues the insertion, so a cache miss here
+	// does not prove the id is free.
+	s.registeredMu.Lock()
+	entry, taken := s.registered[correlationID]
+	stale := taken && s.Options.EvictionTTL > 0 && time.Since(entry.at) > s.Options.EvictionTTL
+	if _, inflight := s.publishing[correlationID]; inflight {
+		// The replacement is recorded but not yet in the cache; an id that
+		// was never published cannot be expired, and a second registration
+		// must not pass on its age.
+		stale = false
+	}
+	if !found && !taken {
+		// A re-registration already waiting on the removal of the expired
+		// entry is still a duplicate; publishing over it would race the same
+		// doomed slot.
+		s.pendingMu.Lock()
+		_, waiting := s.pendingReReg[correlationID]
+		s.pendingMu.Unlock()
+		taken = waiting
+	}
+	s.registeredMu.Unlock()
+	if found || (taken && !stale) {
 		return errors.New("correlation-id provided already exists")
 	}
 	publicKeyData, err := ParseB64RSAPublicKeyFromPEM(publicKey)
@@ -144,6 +239,26 @@ func (s *StorageDB) SetIDPublicKey(correlationID, secretKey, publicKey string) e
 	if s.Options.UseDisk() {
 		_ = s.db.Delete([]byte(correlationID), nil)
 	}
+	if stale {
+		// The expired cache entry's removal is queued but has not run; hand
+		// the replacement to the removal callback instead of publishing over
+		// the doomed slot. If the removal already completed, publish directly.
+		s.registeredMu.Lock()
+		if _, still := s.registered[correlationID]; still {
+			delete(s.registered, correlationID)
+			s.pendingMu.Lock()
+			s.pendingReReg[correlationID] = data
+			s.pendingMu.Unlock()
+			s.registeredMu.Unlock()
+			return nil
+		}
+		s.registeredMu.Unlock()
+	}
+	// Record the registration before the cache Put so a competing caller sees
+	// it even while the insertion is still queued at capacity.
+	s.registeredMu.Lock()
+	s.registered[correlationID] = &registeredEntry{data: data, at: time.Now()}
+	s.registeredMu.Unlock()
 	s.cache.Put(correlationID, data)
 	return nil
 }
