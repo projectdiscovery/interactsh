@@ -47,6 +47,10 @@ type StorageDB struct {
 	// the removal callback completes the publish.
 	pendingMu    sync.Mutex
 	pendingReReg map[string]*CorrelationData
+	// publishing holds ids whose promoted registration is recorded in
+	// registered but whose cache insert has not completed yet. Such an id
+	// cannot be expired, so the stale check must not treat it as expired.
+	publishing map[string]struct{}
 }
 
 // New creates a new storage instance for interactsh data.
@@ -54,7 +58,7 @@ func New(options *Options) (*StorageDB, error) {
 	if options.MaxSharedInteractions <= 0 {
 		options.MaxSharedInteractions = defaultMaxSharedInteractions
 	}
-	storageDB := &StorageDB{Options: options, registered: map[string]*registeredEntry{}, pendingReReg: map[string]*CorrelationData{}}
+	storageDB := &StorageDB{Options: options, registered: map[string]*registeredEntry{}, pendingReReg: map[string]*CorrelationData{}, publishing: map[string]struct{}{}}
 	cacheOptions := []cache.Option{
 		cache.WithMaximumSize(options.MaxSize),
 	}
@@ -100,6 +104,7 @@ func (s *StorageDB) onCacheRemoval(key cache.Key, value cache.Value) {
 	}
 	// Forget the registration, but only if the removed value is the one we
 	// recorded: a stale removal event must not clobber a re-registration.
+	var replacement *CorrelationData
 	if cd, isCorrelation := value.(*CorrelationData); isCorrelation {
 		s.registeredMu.Lock()
 		if cur, ok := s.registered[k]; ok && cur.data == cd {
@@ -116,19 +121,27 @@ func (s *StorageDB) onCacheRemoval(key cache.Key, value cache.Value) {
 			// The expired entry is really gone now; publishing the
 			// replacement earlier would have reused the doomed slot.
 			s.registered[k] = &registeredEntry{data: data, at: time.Now()}
+			s.publishing[k] = struct{}{}
+			replacement = data
 		}
 		s.registeredMu.Unlock()
-		if pending {
-			// Never Put from the cache's event worker: the events channel
-			// (64 entries) can fill under polling load and a blocked send
-			// would deadlock the worker. The expired entry is already out of
-			// the store at this point, so a detached Put lands on a fresh
-			// slot.
-			go s.cache.Put(k, data)
-		}
 	}
 	if s.Options.UseDisk() && s.db != nil {
 		_ = s.db.Delete([]byte(k), &opt.WriteOptions{})
+	}
+	if replacement != nil {
+		// Publish only after the predecessor's disk cleanup: an interaction
+		// written for the replacement must not be removed by it. Never Put
+		// from the cache's event worker either: the events channel (64
+		// entries) can fill under polling load and a blocked send would
+		// deadlock the worker. The expired entry is out of the store, so a
+		// detached Put lands on a fresh slot.
+		go func() {
+			s.cache.Put(k, replacement)
+			s.registeredMu.Lock()
+			delete(s.publishing, k)
+			s.registeredMu.Unlock()
+		}()
 	}
 	cd, _ := value.(*CorrelationData)
 	// Only fire for client sessions (entries with a SecretKey),
@@ -182,6 +195,12 @@ func (s *StorageDB) SetIDPublicKey(correlationID, secretKey, publicKey string) e
 	s.registeredMu.Lock()
 	entry, taken := s.registered[correlationID]
 	stale := taken && s.Options.EvictionTTL > 0 && time.Since(entry.at) > s.Options.EvictionTTL
+	if _, inflight := s.publishing[correlationID]; inflight {
+		// The replacement is recorded but not yet in the cache; an id that
+		// was never published cannot be expired, and a second registration
+		// must not pass on its age.
+		stale = false
+	}
 	if !found && !taken {
 		// A re-registration already waiting on the removal of the expired
 		// entry is still a duplicate; publishing over it would race the same

@@ -256,3 +256,25 @@ func TestOnCacheRemovalHandoffRejectsConcurrentRegistration(t *testing.T) {
 		}
 	}
 }
+
+// A registration whose cache insert is still in flight cannot be stale: a
+// second registration for the same id must be rejected even when the
+// recorded registration is older than the eviction TTL.
+func TestSetIDPublicKeyRejectsWhilePublicationInFlight(t *testing.T) {
+	mem, err := New(&Options{EvictionTTL: time.Hour})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = mem.Close() })
+
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	der, err := x509.MarshalPKIXPublicKey(priv.Public())
+	require.NoError(t, err)
+	pub := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: der}))
+
+	mem.registeredMu.Lock()
+	mem.registered["abc"] = &registeredEntry{data: &CorrelationData{SecretKey: "first"}, at: time.Now().Add(-2 * time.Hour)}
+	mem.publishing["abc"] = struct{}{}
+	mem.registeredMu.Unlock()
+
+	require.Error(t, mem.SetIDPublicKey("abc", "second", pub), "an unpublished registration must stay authoritative")
+}
