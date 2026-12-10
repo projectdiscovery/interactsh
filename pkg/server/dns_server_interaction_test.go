@@ -231,17 +231,21 @@ func startTestDNSServer(t *testing.T, opts *Options) {
 	server := NewDNSServer("udp", opts)
 	alive := make(chan bool, 2)
 	go server.ListenAndServe(alive)
-	<-alive
-	// ListenAndServe signals before the socket is bound, and a UDP dial
-	// succeeds when nothing is listening. Wait until a query is answered.
+	// Register shutdown before any assertion so a failed probe cannot leak
+	// the listener and goroutine.
+	t.Cleanup(func() { _ = server.server.Shutdown() })
+	// false means ListenAndServe failed; probing could then reach another
+	// server holding the port.
+	require.True(t, <-alive, "DNS server failed to start")
+	// A UDP dial never contacts the remote, so it cannot prove the server
+	// is listening. Send a real query until one is answered.
 	require.Eventually(t, func() bool {
 		msg := new(dns.Msg)
-		msg.SetQuestion("ready."+dns.Fqdn(opts.Domains[0]), dns.TypeA)
+		msg.SetQuestion("probe."+opts.Domains[0]+".", dns.TypeA)
 		client := &dns.Client{Net: "udp", Timeout: 100 * time.Millisecond}
 		_, _, err := client.Exchange(msg, fmt.Sprintf("127.0.0.1:%d", opts.DnsPort))
 		return err == nil
-	}, 2*time.Second, 10*time.Millisecond)
-	t.Cleanup(func() { _ = server.server.Shutdown() })
+	}, 5*time.Second, 50*time.Millisecond)
 }
 
 func sendDNSQuery(t *testing.T, port int, name string) {
