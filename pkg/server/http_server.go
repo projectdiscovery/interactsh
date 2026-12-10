@@ -390,9 +390,6 @@ func decodeB64BodyPath(path string) []byte {
 func writeResponseFromDynamicRequest(w http.ResponseWriter, req *http.Request) {
 	values := req.URL.Query()
 
-	if decoded := decodeB64BodyPath(req.URL.Path); decoded != nil {
-		_, _ = w.Write(decoded)
-	}
 	if headers := values["header"]; len(headers) > 0 {
 		for _, header := range headers {
 			if headerParts := strings.SplitN(header, ":", 2); len(headerParts) == 2 {
@@ -407,6 +404,11 @@ func writeResponseFromDynamicRequest(w http.ResponseWriter, req *http.Request) {
 	if status := values.Get("status"); status != "" {
 		parsed, _ := strconv.Atoi(status)
 		w.WriteHeader(parsed)
+	}
+	// The path body goes first, but only after the status and headers, because
+	// the first write commits an implicit 200 and the headers set so far.
+	if decoded := decodeB64BodyPath(req.URL.Path); decoded != nil {
+		_, _ = w.Write(decoded)
 	}
 	if body := values.Get("body"); body != "" {
 		_, _ = w.Write([]byte(body))
