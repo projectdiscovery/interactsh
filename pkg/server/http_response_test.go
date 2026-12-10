@@ -118,6 +118,22 @@ func TestSMTPRootTLDIgnoresLookalikeRecipients(t *testing.T) {
 	require.Len(t, store.items, 1)
 }
 
+// With -origin-ip-header, every other interaction records the header value as
+// the remote address. The root TLD record shadowed that with the socket peer.
+func TestRootTLDInteractionHonorsOriginIPHeader(t *testing.T) {
+	h, store := newLoggedHTTPServer(t, &Options{RootTLD: true, OriginIPHeader: "X-Real-IP"})
+
+	req := httptest.NewRequest(http.MethodGet, "http://abc123.example.com/", nil)
+	req.RemoteAddr = "10.0.0.1:4444"
+	req.Header.Set("X-Real-IP", "203.0.113.9")
+	h.nontlsserver.Handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	require.NotEmpty(t, store.items)
+	for _, in := range store.items {
+		require.Equal(t, "203.0.113.9", in.RemoteAddress, "%+v", in.UniqueID)
+	}
+}
+
 // The b64_body path writes the body, so the status and headers from the query
 // must be applied before it. Writing the body first made net/http commit an
 // implicit 200 and silently dropped ?status=.
