@@ -170,12 +170,8 @@ func (h *HTTPServer) logger(handler http.Handler) http.HandlerFunc {
 
 		// if root-tld is enabled stores any interaction towards the main domain
 		if h.options.RootTLD {
-			requestHost := r.Host
-			if host, _, err := net.SplitHostPort(r.Host); err == nil {
-				requestHost = host
-			}
 			for _, domain := range h.options.Domains {
-				if h.options.RootTLD && stringsutil.HasSuffixI(requestHost, domain) {
+				if h.options.RootTLD && hostWithinDomain(r.Host, domain) {
 					ID := domain
 					host, _, _ := net.SplitHostPort(r.RemoteAddr)
 					interaction := &Interaction{
@@ -278,7 +274,7 @@ func extractServerDomain(h *HTTPServer, req *http.Request) string {
 	if len(h.options.Domains) > 0 {
 		// attempts to extract the domain name from host header
 		for _, configuredDomain := range h.options.Domains {
-			if stringsutil.HasSuffixI(req.Host, configuredDomain) {
+			if hostWithinDomain(req.Host, configuredDomain) {
 				domain = configuredDomain
 				break
 			}

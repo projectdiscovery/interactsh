@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -50,6 +51,71 @@ func newLoggedHTTPServer(t *testing.T, opts *Options) (*HTTPServer, *recordingSt
 	h, err := NewHTTPServer(opts)
 	require.NoError(t, err)
 	return h, store
+}
+
+func TestHostWithinDomain(t *testing.T) {
+	for _, tc := range []struct {
+		host, domain string
+		want         bool
+	}{
+		{"example.com", "example.com", true},
+		{"EXAMPLE.com", "example.com", true},
+		{"a.b.example.com", "example.com", true},
+		{"a.example.com:8080", "example.com", true},
+		{"example.com:8443", "example.com", true},
+		{"a.example.com.", "example.com", true},
+		{"notexample.com", "example.com", false},
+		{"example.com.evil.net", "example.com", false},
+		{"", "example.com", false},
+		{"example.com", "", false},
+	} {
+		require.Equal(t, tc.want, hostWithinDomain(tc.host, tc.domain), "%q in %q", tc.host, tc.domain)
+	}
+}
+
+// Another domain that merely ends with the configured one is not part of it.
+// DNS already matches on whole labels; HTTP and SMTP matched on raw suffix and
+// filed such requests under the root domain.
+func TestRootTLDIgnoresLookalikeHost(t *testing.T) {
+	h, store := newLoggedHTTPServer(t, &Options{RootTLD: true})
+	for _, host := range []string{"yyyexample.com", "yyyexample.com:8080"} {
+		req := httptest.NewRequest(http.MethodGet, "http://"+host+"/", nil)
+		req.Host = host
+		h.nontlsserver.Handler.ServeHTTP(httptest.NewRecorder(), req)
+	}
+	require.Empty(t, store.items)
+
+	req := httptest.NewRequest(http.MethodGet, "http://example.com:8080/", nil)
+	req.Host = "example.com:8080"
+	h.nontlsserver.Handler.ServeHTTP(httptest.NewRecorder(), req)
+	require.Len(t, store.items, 1)
+}
+
+func TestServerHeaderUsesMatchedDomainWhenHostHasPort(t *testing.T) {
+	h, _ := newLoggedHTTPServer(t, &Options{})
+	h.options.Domains = []string{"first.test", "second.test"}
+	for host, want := range map[string]string{
+		"a.second.test:8080":  "second.test",
+		"a.second.test":       "second.test",
+		"notsecond.test:8080": "first.test",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://"+host+"/", nil)
+		req.Host = host
+		require.Equal(t, want, extractServerDomain(h, req), host)
+	}
+}
+
+func TestSMTPRootTLDIgnoresLookalikeRecipients(t *testing.T) {
+	store := &recordingStorage{Storage: newTestStorage(t)}
+	opts := &Options{Domains: []string{"example.com"}, Storage: store, RootTLD: true, CorrelationIdLength: 3, CorrelationIdNonceLength: 3, Stats: &Metrics{}}
+	srv, err := NewSMTPServer(opts)
+	require.NoError(t, err)
+
+	srv.storeSMTPRecipients(&net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 25}, "a@b.c", "raw", []string{"x@yyyexample.com", "no-at-sign-example.com"})
+	require.Empty(t, store.items)
+
+	srv.storeSMTPRecipients(&net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 25}, "a@b.c", "raw", []string{"x@mail.example.com"})
+	require.Len(t, store.items, 1)
 }
 
 // The stored raw response has to match what the client received, including
