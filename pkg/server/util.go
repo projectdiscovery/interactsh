@@ -120,3 +120,18 @@ func (options *Options) extractCorrelationID(host string) (uniqueID, fullID stri
 	}
 	return "", ""
 }
+
+// hostWithinDomain reports whether host is domain itself or one of its
+// subdomains. The match is on whole labels, so "notexample.com" is not within
+// "example.com". A port and a trailing dot on host are ignored.
+func hostWithinDomain(host, domain string) bool {
+	if hostOnly, _, err := net.SplitHostPort(host); err == nil {
+		host = hostOnly
+	}
+	host = strings.TrimSuffix(host, ".")
+	domain = strings.TrimSuffix(domain, ".")
+	if domain == "" {
+		return false
+	}
+	return strings.EqualFold(host, domain) || stringsutil.HasSuffixI(host, "."+domain)
+}
