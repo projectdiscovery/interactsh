@@ -335,11 +335,11 @@ func (h *HTTPServer) defaultHandler(w http.ResponseWriter, req *http.Request) {
 	} else if strings.EqualFold(req.URL.Path, "/robots.txt") {
 		_, _ = fmt.Fprintf(w, "User-agent: *\nDisallow: / # %s", reflection)
 	} else if stringsutil.HasSuffixI(req.URL.Path, ".json") {
-		_, _ = fmt.Fprintf(w, "{\"data\":\"%s\"}", reflection)
 		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, "{\"data\":\"%s\"}", reflection)
 	} else if stringsutil.HasSuffixI(req.URL.Path, ".xml") {
-		_, _ = fmt.Fprintf(w, "<data>%s</data>", reflection)
 		w.Header().Set("Content-Type", "application/xml")
+		_, _ = fmt.Fprintf(w, "<data>%s</data>", reflection)
 	} else {
 		if h.options.DynamicResp && (len(req.URL.Query()) > 0 || stringsutil.HasPrefixI(req.URL.Path, "/b64_body:")) {
 			writeResponseFromDynamicRequest(w, req)

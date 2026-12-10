@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -130,5 +131,27 @@ func TestRootTLDInteractionHonorsOriginIPHeader(t *testing.T) {
 	require.NotEmpty(t, store.items)
 	for _, in := range store.items {
 		require.Equal(t, "203.0.113.9", in.RemoteAddress, "%+v", in.UniqueID)
+	}
+}
+
+// The stored raw response has to match what the client received, including
+// headers the handler sets while writing the body.
+func TestStoredRawResponseIncludesContentTypeOfJSONAndXML(t *testing.T) {
+	for _, tc := range []struct{ path, want string }{
+		{"/x.json", "Content-Type: application/json"},
+		{"/x.xml", "Content-Type: application/xml"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			h, store := newLoggedHTTPServer(t, &Options{})
+
+			req := httptest.NewRequest(http.MethodGet, "http://abc345.example.com"+tc.path, nil)
+			req.Host = "abc345.example.com"
+			w := httptest.NewRecorder()
+			h.nontlsserver.Handler.ServeHTTP(w, req)
+			require.Contains(t, w.Header().Get("Content-Type"), strings.TrimPrefix(tc.want, "Content-Type: "))
+
+			require.NotEmpty(t, store.items)
+			require.Contains(t, store.items[0].RawResponse, tc.want)
+		})
 	}
 }
