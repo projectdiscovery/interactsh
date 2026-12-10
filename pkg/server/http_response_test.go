@@ -116,3 +116,19 @@ func TestSMTPRootTLDIgnoresLookalikeRecipients(t *testing.T) {
 	srv.storeSMTPRecipients(&net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 25}, "a@b.c", "raw", []string{"x@mail.example.com"})
 	require.Len(t, store.items, 1)
 }
+
+// With -origin-ip-header, every other interaction records the header value as
+// the remote address. The root TLD record shadowed that with the socket peer.
+func TestRootTLDInteractionHonorsOriginIPHeader(t *testing.T) {
+	h, store := newLoggedHTTPServer(t, &Options{RootTLD: true, OriginIPHeader: "X-Real-IP"})
+
+	req := httptest.NewRequest(http.MethodGet, "http://abc123.example.com/", nil)
+	req.RemoteAddr = "10.0.0.1:4444"
+	req.Header.Set("X-Real-IP", "203.0.113.9")
+	h.nontlsserver.Handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	require.NotEmpty(t, store.items)
+	for _, in := range store.items {
+		require.Equal(t, "203.0.113.9", in.RemoteAddress, "%+v", in.UniqueID)
+	}
+}
