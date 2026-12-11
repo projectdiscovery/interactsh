@@ -30,7 +30,6 @@ jobs:
   build:
     name: Test Builds
     needs: [lint]
-    if: ${{ !endsWith(github.actor, '[bot]') }}
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
