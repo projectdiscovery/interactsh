@@ -209,7 +209,7 @@ func main() {
 		cliOptions.Hostmasters = append(cliOptions.Hostmasters, hostmaster)
 	}
 
-	serverOptions := cliOptions.AsServerOptions()
+	serverOptions := asServerOptions(cliOptions)
 	if cliOptions.Debug {
 		gologger.DefaultLogger.SetMaxLevel(levels.LevelDebug)
 	}
@@ -639,4 +639,84 @@ func sameDirectory(a, b string) (bool, error) {
 		return false, err
 	}
 	return ra == rb, nil
+}
+
+func asServerOptions(cliServerOptions *options.CLIServerOptions) *server.Options {
+	var ipAddresses []net.IP
+
+	for _, ipAddress := range cliServerOptions.IPAddresses {
+		parsedIP := net.ParseIP(ipAddress)
+		if parsedIP != nil {
+			ipAddresses = append(ipAddresses, parsedIP)
+		} else {
+			if cliServerOptions.Debug {
+				gologger.Warning().Msgf("Invalid IP address '%s' will be ignored\n", ipAddress)
+			}
+		}
+	}
+
+	ipAddresses = uniqueIPs(ipAddresses)
+
+	return &server.Options{
+		Domains:                  cliServerOptions.Domains,
+		DnsPort:                  cliServerOptions.DnsPort,
+		IPAddresses:              ipAddresses,
+		ListenIP:                 cliServerOptions.ListenIP,
+		HttpPort:                 cliServerOptions.HttpPort,
+		HttpsPort:                cliServerOptions.HttpsPort,
+		Hostmasters:              cliServerOptions.Hostmasters,
+		SmbPort:                  cliServerOptions.SmbPort,
+		SmtpPort:                 cliServerOptions.SmtpPort,
+		SmtpsPort:                cliServerOptions.SmtpsPort,
+		SmtpAutoTLSPort:          cliServerOptions.SmtpAutoTLSPort,
+		FtpPort:                  cliServerOptions.FtpPort,
+		FtpsPort:                 cliServerOptions.FtpsPort,
+		LdapPort:                 cliServerOptions.LdapPort,
+		Auth:                     cliServerOptions.Auth,
+		HTTPIndex:                cliServerOptions.HTTPIndex,
+		HTTPDirectory:            cliServerOptions.HTTPDirectory,
+		Token:                    cliServerOptions.Token,
+		Version:                  options.Version,
+		DynamicResp:              cliServerOptions.DynamicResp,
+		OriginURL:                cliServerOptions.OriginURL,
+		RootTLD:                  cliServerOptions.RootTLD,
+		FTPDirectory:             cliServerOptions.FTPDirectory,
+		CorrelationIdLength:      cliServerOptions.CorrelationIdLength,
+		CorrelationIdNonceLength: cliServerOptions.CorrelationIdNonceLength,
+		ScanEverywhere:           cliServerOptions.ScanEverywhere,
+		CertificatePath:          cliServerOptions.CertificatePath,
+		CustomRecords:            cliServerOptions.CustomRecords,
+		PrivateKeyPath:           cliServerOptions.PrivateKeyPath,
+		OriginIPHeader:           cliServerOptions.OriginIPHeader,
+		DiskStorage:              cliServerOptions.DiskStorage,
+		DiskStoragePath:          cliServerOptions.DiskStoragePath,
+		EnableMetrics:            cliServerOptions.EnableMetrics,
+		NoVersionHeader:          cliServerOptions.NoVersionHeader,
+		HeaderServer:             cliServerOptions.HeaderServer,
+		DefaultHTTPResponseFile:  cliServerOptions.DefaultHTTPResponseFile,
+		MaxBodySize:              int64(cliServerOptions.MaxBodySize),
+		Ftp:                      cliServerOptions.Ftp,
+		Upload:                   cliServerOptions.Upload,
+		UploadDirectory:          cliServerOptions.UploadDirectory,
+		UploadMaxFileSize:        int64(cliServerOptions.UploadMaxFileSize),
+		UploadMaxFiles:           cliServerOptions.UploadMaxFiles,
+		UploadMaxTotalSize:       int64(cliServerOptions.UploadMaxTotalSize),
+		UploadTTL:                cliServerOptions.UploadTTL,
+	}
+}
+
+// uniqueIPs removes duplicate IP addresses from a slice
+func uniqueIPs(ips []net.IP) []net.IP {
+	seen := make(map[string]bool)
+	result := []net.IP{}
+
+	for _, ip := range ips {
+		key := ip.String()
+		if !seen[key] {
+			seen[key] = true
+			result = append(result, ip)
+		}
+	}
+
+	return result
 }

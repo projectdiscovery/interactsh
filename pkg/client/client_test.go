@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/projectdiscovery/interactsh/pkg/options"
-	"github.com/projectdiscovery/interactsh/pkg/server"
+	"github.com/projectdiscovery/interactsh/pkg/types"
 	"github.com/projectdiscovery/retryablehttp-go"
 	"github.com/stretchr/testify/require"
 )
@@ -23,7 +23,7 @@ func TestNewAcceptsServerURLWithOptionalTrailingSlash(t *testing.T) {
 			// Some deployments canonicalize this path with a redirect that drops the POST body.
 			http.Redirect(w, r, "/register", http.StatusMovedPermanently)
 		case "/register", "/base%2F/register":
-			request := &server.RegisterRequest{}
+			request := &types.RegisterRequest{}
 			if err := json.NewDecoder(r.Body).Decode(request); err != nil {
 				http.Error(w, fmt.Sprintf(`{"error":"could not decode json body: %s"}`, err), http.StatusBadRequest)
 				return
@@ -90,7 +90,7 @@ func TestNewAcceptsServerURLWithOptionalTrailingSlash(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Equal(t, registrationsBeforeResume+1, registrationCount.Load())
-		require.NoError(t, resumedClient.getInteractions(func(*server.Interaction) {}))
+		require.NoError(t, resumedClient.getInteractions(func(*types.Interaction) {}))
 		require.NoError(t, resumedClient.Close())
 	})
 }

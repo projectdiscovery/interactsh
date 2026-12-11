@@ -28,9 +28,9 @@ import (
 	asnmap "github.com/projectdiscovery/asnmap/libs"
 	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/interactsh/pkg/options"
-	"github.com/projectdiscovery/interactsh/pkg/server"
 	"github.com/projectdiscovery/interactsh/pkg/settings"
 	"github.com/projectdiscovery/interactsh/pkg/storage"
+	"github.com/projectdiscovery/interactsh/pkg/types"
 	"github.com/projectdiscovery/retryablehttp-go"
 	"github.com/projectdiscovery/utils/errkit"
 	iputil "github.com/projectdiscovery/utils/ip"
@@ -73,7 +73,7 @@ type Client struct {
 	// still alive never learns what the server offers, and "unknown" must not be
 	// read as "the server offers nothing".
 	capabilitiesKnown atomic.Bool
-	// capabilities holds the *server.Capabilities advertised at registration.
+	// capabilities holds the *types.Capabilities advertised at registration.
 	// Written from performRegistration, which the keep-alive goroutine also
 	// calls, hence atomic.Value rather than a bare field.
 	capabilities atomic.Value
@@ -287,7 +287,7 @@ func (c *Client) initializeRSAKeys() ([]byte, error) {
 }
 
 func encodeRegistrationRequest(publicKey, secretkey, correlationID string) ([]byte, error) {
-	register := server.RegisterRequest{
+	register := types.RegisterRequest{
 		PublicKey:     publicKey,
 		SecretKey:     secretkey,
 		CorrelationID: correlationID,
@@ -408,7 +408,7 @@ func parseServerURL(value string) (*url.URL, error) {
 }
 
 // InteractionCallback is a callback function for a reported interaction
-type InteractionCallback func(*server.Interaction)
+type InteractionCallback func(*types.Interaction)
 
 // StartPolling the server each duration and returns any events
 // that may have been captured by the collaborator server.
@@ -493,7 +493,7 @@ func (c *Client) getInteractions(callback InteractionCallback) error {
 		}
 		return fmt.Errorf("could not poll interactions: %s", string(data))
 	}
-	response := &server.PollResponse{}
+	response := &types.PollResponse{}
 	if err := json.NewDecoder(resp.Body).Decode(response); err != nil {
 		c.logger.Error().Msgf("Could not decode interactions: %v\n", err)
 		return err
@@ -506,7 +506,7 @@ func (c *Client) getInteractions(callback InteractionCallback) error {
 			continue
 		}
 		plaintext = bytes.TrimRight(plaintext, " \t\r\n")
-		interaction := &server.Interaction{}
+		interaction := &types.Interaction{}
 		if err := json.Unmarshal(plaintext, interaction); err != nil {
 			c.logger.Error().Msgf("Could not unmarshal interaction data interaction: %v\n", err)
 			continue
@@ -515,7 +515,7 @@ func (c *Client) getInteractions(callback InteractionCallback) error {
 	}
 
 	for _, plaintext := range response.Extra {
-		interaction := &server.Interaction{}
+		interaction := &types.Interaction{}
 		if err := json.Unmarshal([]byte(plaintext), interaction); err != nil {
 			c.logger.Error().Msgf("Could not unmarshal interaction data interaction: %v\n", err)
 			continue
@@ -528,7 +528,7 @@ func (c *Client) getInteractions(callback InteractionCallback) error {
 		if len(data) == 0 {
 			continue
 		}
-		interaction := &server.Interaction{}
+		interaction := &types.Interaction{}
 		if err := json.Unmarshal([]byte(data), interaction); err != nil {
 			c.logger.Error().Msgf("Could not unmarshal interaction data interaction: %v\n", err)
 			continue
@@ -540,7 +540,7 @@ func (c *Client) getInteractions(callback InteractionCallback) error {
 }
 
 // TryGetAsnInfo attempts to enrich interaction with asn data
-func (c *Client) TryGetAsnInfo(interaction *server.Interaction) error {
+func (c *Client) TryGetAsnInfo(interaction *types.Interaction) error {
 	var remoteIp string
 	if iputil.IsIP(interaction.RemoteAddress) {
 		remoteIp = interaction.RemoteAddress
@@ -597,7 +597,7 @@ func (c *Client) Close() error {
 
 	close(c.quitKeepAliveChan)
 
-	register := server.DeregisterRequest{
+	register := types.DeregisterRequest{
 		CorrelationID: c.correlationID,
 		SecretKey:     c.secretKey,
 	}
@@ -670,7 +670,7 @@ func (c *Client) performRegistration(serverURL string, payload []byte) error {
 		data, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("could not register to server: %s", string(data))
 	}
-	response := &server.RegisterResponse{}
+	response := &types.RegisterResponse{}
 	if err := json.NewDecoder(resp.Body).Decode(response); err != nil {
 		return errkit.Wrap(err, "could not register to server")
 	}
@@ -701,8 +701,8 @@ func (c *Client) CapabilitiesKnown() bool { return c.capabilitiesKnown.Load() }
 
 // Capabilities returns the optional features advertised by the server at
 // registration, or nil if the server did not advertise any.
-func (c *Client) Capabilities() *server.Capabilities {
-	caps, _ := c.capabilities.Load().(*server.Capabilities)
+func (c *Client) Capabilities() *types.Capabilities {
+	caps, _ := c.capabilities.Load().(*types.Capabilities)
 	return caps
 }
 

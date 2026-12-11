@@ -12,13 +12,13 @@ import (
 	"testing"
 
 	"github.com/projectdiscovery/gologger"
-	"github.com/projectdiscovery/interactsh/pkg/server"
+	"github.com/projectdiscovery/interactsh/pkg/types"
 	"github.com/projectdiscovery/retryablehttp-go"
 	"github.com/stretchr/testify/require"
 )
 
 // newUploadClient returns a client pointed at handler, already "registered".
-func newUploadClient(t *testing.T, handler http.HandlerFunc, caps *server.Capabilities) *Client {
+func newUploadClient(t *testing.T, handler http.HandlerFunc, caps *types.Capabilities) *Client {
 	t.Helper()
 
 	ts := httptest.NewServer(handler)
@@ -75,22 +75,22 @@ func TestUploadSentinelsAreDirectional(t *testing.T) {
 }
 
 func TestUploadFiles(t *testing.T) {
-	caps := &server.Capabilities{Upload: true, UploadMaxFileSize: 1024, UploadMaxFiles: 5, FTP: true}
+	caps := &types.Capabilities{Upload: true, UploadMaxFileSize: 1024, UploadMaxFiles: 5, FTP: true}
 
 	t.Run("posts the expected request and decodes the response", func(t *testing.T) {
 		var (
 			gotAuth   string
 			gotPath   string
 			gotMethod string
-			gotBody   server.UploadRequest
+			gotBody   types.UploadRequest
 		)
 		c := newUploadClient(t, func(w http.ResponseWriter, r *http.Request) {
 			gotAuth, gotPath, gotMethod = r.Header.Get("Authorization"), r.URL.Path, r.Method
 			require.NoError(t, json.NewDecoder(r.Body).Decode(&gotBody))
 
-			_ = json.NewEncoder(w).Encode(&server.UploadResponse{
+			_ = json.NewEncoder(w).Encode(&types.UploadResponse{
 				Message: "upload successful",
-				Files: []server.UploadedFileResponse{{
+				Files: []types.UploadedFileResponse{{
 					Name: "evil.dtd", Size: 7, SHA256: "abc",
 					HTTPPath: "/f/evil.dtd", FTPPath: "/.interactsh-user-uploads/c6rj61aciaeutn2ae680/evil.dtd",
 				}},
@@ -181,9 +181,9 @@ func TestUploadFiles(t *testing.T) {
 		var called atomic.Bool
 		c := newResumedUploadClient(t, func(w http.ResponseWriter, r *http.Request) {
 			called.Store(true)
-			_ = json.NewEncoder(w).Encode(&server.UploadResponse{
+			_ = json.NewEncoder(w).Encode(&types.UploadResponse{
 				Message: "upload successful",
-				Files: []server.UploadedFileResponse{{
+				Files: []types.UploadedFileResponse{{
 					Name: "a.dtd", Size: 1, SHA256: "abc", HTTPPath: "/f/a.dtd",
 				}},
 			})
@@ -220,7 +220,7 @@ func TestUploadFiles(t *testing.T) {
 		var called atomic.Bool
 		c := newUploadClient(t, func(w http.ResponseWriter, r *http.Request) {
 			called.Store(true)
-		}, &server.Capabilities{Upload: false})
+		}, &types.Capabilities{Upload: false})
 
 		_, err := c.UploadFiles([]string{writeTempFile(t, "a.dtd", []byte("x"))})
 		require.ErrorIs(t, err, ErrUploadUnsupported)
