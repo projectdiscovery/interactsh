@@ -20,8 +20,8 @@ import (
 	"github.com/projectdiscovery/interactsh/internal/runner"
 	"github.com/projectdiscovery/interactsh/pkg/client"
 	"github.com/projectdiscovery/interactsh/pkg/options"
-	"github.com/projectdiscovery/interactsh/pkg/server"
 	"github.com/projectdiscovery/interactsh/pkg/settings"
+	"github.com/projectdiscovery/interactsh/pkg/types"
 	"github.com/projectdiscovery/utils/auth/pdcp"
 	"github.com/projectdiscovery/utils/env"
 	fileutil "github.com/projectdiscovery/utils/file"
@@ -234,7 +234,7 @@ func main() {
 		}
 	}
 
-	err = client.StartPolling(time.Duration(cliOptions.PollInterval)*time.Second, func(interaction *server.Interaction) {
+	err = client.StartPolling(time.Duration(cliOptions.PollInterval)*time.Second, func(interaction *types.Interaction) {
 		if matcher != nil && !matcher.match(interaction.FullId) {
 			return
 		}

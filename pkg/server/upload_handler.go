@@ -17,56 +17,20 @@ import (
 
 	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/interactsh/pkg/storage"
+	"github.com/projectdiscovery/interactsh/pkg/types"
 )
 
-// Capabilities advertises optional server features to clients at registration.
-// Clients use it to decide whether to attempt an upload at all, and which URLs
-// are worth printing.
-type Capabilities struct {
-	Upload            bool  `json:"upload"`
-	UploadMaxFileSize int64 `json:"upload-max-file-size,omitempty"`
-	UploadMaxFiles    int   `json:"upload-max-files,omitempty"`
-	FTP               bool  `json:"ftp"`
-}
+type Capabilities = types.Capabilities
 
-// RegisterResponse is the response to a client registration. The bare
-// {"message": ...} shape older clients expect is preserved, so an old client
-// against a new server simply ignores the extra key, and a new client against
-// an old server sees a nil Capabilities.
-type RegisterResponse struct {
-	Message      string        `json:"message"`
-	Capabilities *Capabilities `json:"capabilities,omitempty"`
-}
+type RegisterResponse = types.RegisterResponse
 
-// UploadFileRequest is a single file within an upload request.
-type UploadFileRequest struct {
-	Name string `json:"name"`
-	Data string `json:"data"` // base64
-}
+type UploadFileRequest = types.UploadFileRequest
 
-// UploadRequest is a request to host files against a correlation ID.
-type UploadRequest struct {
-	CorrelationID string              `json:"correlation-id"`
-	SecretKey     string              `json:"secret-key"`
-	Files         []UploadFileRequest `json:"files"`
-}
+type UploadRequest = types.UploadRequest
 
-// UploadedFileResponse describes one hosted file. Paths rather than URLs: the
-// server does not know which of its domains, or which scheme, the client will
-// use to reference the file.
-type UploadedFileResponse struct {
-	Name     string `json:"name"`
-	Size     int64  `json:"size"`
-	SHA256   string `json:"sha256"`
-	HTTPPath string `json:"http-path"`
-	FTPPath  string `json:"ftp-path"`
-}
+type UploadedFileResponse = types.UploadedFileResponse
 
-// UploadResponse is the response to a successful upload.
-type UploadResponse struct {
-	Message string                 `json:"message"`
-	Files   []UploadedFileResponse `json:"files"`
-}
+type UploadResponse = types.UploadResponse
 
 // capabilities describes what this server offers.
 func (h *HTTPServer) capabilities() *Capabilities {

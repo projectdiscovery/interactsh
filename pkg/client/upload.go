@@ -15,7 +15,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/projectdiscovery/interactsh/pkg/server"
+	"github.com/projectdiscovery/interactsh/pkg/types"
 	"github.com/projectdiscovery/retryablehttp-go"
 	"github.com/projectdiscovery/utils/errkit"
 )
@@ -147,7 +147,7 @@ func (c *Client) UploadFiles(paths []string) ([]UploadedFile, error) {
 		return nil, fmt.Errorf("could not upload files (%s): %s", resp.Status, strings.TrimSpace(string(body)))
 	}
 
-	response := &server.UploadResponse{}
+	response := &types.UploadResponse{}
 	if err := json.NewDecoder(resp.Body).Decode(response); err != nil {
 		return nil, errkit.Wrap(err, "could not decode upload response")
 	}
@@ -167,7 +167,7 @@ func (c *Client) UploadFiles(paths []string) ([]UploadedFile, error) {
 
 // buildUploadRequest reads and validates the local files before anything is
 // sent, so a bad path or an oversize file fails immediately and clearly.
-func (c *Client) buildUploadRequest(paths []string) (*server.UploadRequest, error) {
+func (c *Client) buildUploadRequest(paths []string) (*types.UploadRequest, error) {
 	maxFileSize, maxFiles := int64(defaultMaxUploadFileSize), 0
 	if caps := c.Capabilities(); caps != nil {
 		if caps.UploadMaxFileSize > 0 {
@@ -179,7 +179,7 @@ func (c *Client) buildUploadRequest(paths []string) (*server.UploadRequest, erro
 		return nil, fmt.Errorf("%d files requested but the server accepts at most %d", len(paths), maxFiles)
 	}
 
-	request := &server.UploadRequest{CorrelationID: c.correlationID, SecretKey: c.secretKey}
+	request := &types.UploadRequest{CorrelationID: c.correlationID, SecretKey: c.secretKey}
 	seen := make(map[string]string, len(paths))
 
 	for _, p := range paths {
@@ -211,7 +211,7 @@ func (c *Client) buildUploadRequest(paths []string) (*server.UploadRequest, erro
 		if err != nil {
 			return nil, errkit.Wrap(err, "could not read file "+p)
 		}
-		request.Files = append(request.Files, server.UploadFileRequest{
+		request.Files = append(request.Files, types.UploadFileRequest{
 			Name: name,
 			Data: base64.StdEncoding.EncodeToString(data),
 		})

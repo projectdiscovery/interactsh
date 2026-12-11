@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/projectdiscovery/gologger"
+	"github.com/projectdiscovery/interactsh/pkg/types"
 	stringsutil "github.com/projectdiscovery/utils/strings"
 )
 
@@ -415,15 +416,7 @@ func writeResponseFromDynamicRequest(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
-// RegisterRequest is a request for client registration to interactsh server.
-type RegisterRequest struct {
-	// PublicKey is the public RSA Key of the client.
-	PublicKey string `json:"public-key"`
-	// SecretKey is the secret-key for correlation ID registered for the client.
-	SecretKey string `json:"secret-key"`
-	// CorrelationID is an ID for correlation with requests.
-	CorrelationID string `json:"correlation-id"`
-}
+type RegisterRequest = types.RegisterRequest
 
 // registerHandler is a handler for client register requests
 func (h *HTTPServer) registerHandler(w http.ResponseWriter, req *http.Request) {
@@ -462,13 +455,7 @@ func (h *HTTPServer) registerHandler(w http.ResponseWriter, req *http.Request) {
 	gologger.Debug().Msgf("Registered correlationID %s for key\n", r.CorrelationID)
 }
 
-// DeregisterRequest is a request for client deregistration to interactsh server.
-type DeregisterRequest struct {
-	// CorrelationID is an ID for correlation with requests.
-	CorrelationID string `json:"correlation-id"`
-	// SecretKey is the secretKey for the interactsh client.
-	SecretKey string `json:"secret-key"`
-}
+type DeregisterRequest = types.DeregisterRequest
 
 // deregisterHandler is a handler for client deregister requests
 func (h *HTTPServer) deregisterHandler(w http.ResponseWriter, req *http.Request) {
@@ -507,13 +494,7 @@ func (h *HTTPServer) deregisterHandler(w http.ResponseWriter, req *http.Request)
 	gologger.Debug().Msgf("Deregistered correlationID %s for key\n", r.CorrelationID)
 }
 
-// PollResponse is the response for a polling request
-type PollResponse struct {
-	Data    []string `json:"data"`
-	Extra   []string `json:"extra"`
-	AESKey  string   `json:"aes_key"`
-	TLDData []string `json:"tlddata,omitempty"`
-}
+type PollResponse = types.PollResponse
 
 // pollHandler is a handler for client poll requests
 func (h *HTTPServer) pollHandler(w http.ResponseWriter, req *http.Request) {
