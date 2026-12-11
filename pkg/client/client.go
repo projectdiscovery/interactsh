@@ -201,9 +201,10 @@ func New(options *Options) (*Client, error) {
 
 	if options.SessionInfo != nil {
 		privKey, err := x509.ParsePKCS1PrivateKey([]byte(options.SessionInfo.PrivateKey))
-		if err == nil {
-			client.privKey = privKey
+		if err != nil {
+			return nil, errkit.Wrap(err, "failed to parse private key")
 		}
+		client.privKey = privKey
 		pubKey, err := decodePublicKey(options.SessionInfo.PublicKey)
 		if err != nil {
 			return nil, errkit.Wrap(err, "failed to decode public key")
