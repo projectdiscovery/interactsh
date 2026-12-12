@@ -25,9 +25,8 @@ func newMiniredisStorage(t *testing.T, evictionTTL time.Duration, maxShared int)
 }
 
 // TestRedisEvictsIdleConsumers checks that a consumer that stopped polling is
-// evicted under the sliding strategy, where the TTL refresh of the shared
-// keys outlives the consumer's own state, so the bucket is dropped once the
-// last live consumer leaves.
+// evicted under the sliding strategy while another consumer keeps the shared
+// keys alive, so the bucket is dropped once the last live consumer leaves.
 func TestRedisEvictsIdleConsumers(t *testing.T) {
 	const ttl = 200 * time.Millisecond
 	store, mr := newMiniredisStorage(t, ttl, 0)
