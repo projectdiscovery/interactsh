@@ -445,7 +445,8 @@ func (s *StorageRedis) RemoveID(correlationID, secret string) error {
 
 // GetCacheItem returns the CorrelationData associated with the token. Only the
 // fields stored in the meta hash are populated; per-consumer offsets live in
-// separate keys. An unknown token counts as a miss, as in addInteraction, and is reported as ErrCorrelationIdNotFound.
+// separate keys. An unknown token counts as a miss, as in addInteraction, and
+// is reported as ErrCorrelationIdNotFound.
 func (s *StorageRedis) GetCacheItem(token string) (*CorrelationData, error) {
 	ctx := context.Background()
 	res, err := s.client.HGetAll(ctx, s.metaKey(token)).Result()
