@@ -37,10 +37,8 @@ func TestSMTPAbandonedBDATTransactions(t *testing.T) {
 		strings.Repeat("MAIL FROM:<a@a.com>\r\nRCPT TO:<b@example.com>\r\nBDAT 1\r\nXRSET\r\n", 60) +
 		"QUIT\r\n"
 	var wg sync.WaitGroup
-	for i := 0; i < 50; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 50 {
+		wg.Go(func() {
 			conn, err := net.Dial("tcp", ln.Addr().String())
 			if err != nil {
 				return
@@ -49,7 +47,7 @@ func TestSMTPAbandonedBDATTransactions(t *testing.T) {
 			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 			_, _ = conn.Write([]byte(script))
 			_, _ = io.Copy(io.Discard, conn)
-		}()
+		})
 	}
 	wg.Wait()
 
@@ -116,7 +114,8 @@ func TestSMTPPipelinedBDATAfterQuit(t *testing.T) {
 		Stats:    &Metrics{},
 	})
 	require.NoError(t, err)
-	// The second BDAT runs on a closed session and go-smtp logs the panic.
+	// Without ReadTimeout, the second BDAT runs on a closed session and
+	// go-smtp logs the panic.
 	srv.smtpServer.ErrorLog = log.New(io.Discard, "", 0)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -126,10 +125,8 @@ func TestSMTPPipelinedBDATAfterQuit(t *testing.T) {
 	baseline := runtime.NumGoroutine()
 	script := "EHLO client\r\nMAIL FROM:<a@a.com>\r\nRCPT TO:<b@example.com>\r\nBDAT 1\r\nAQUIT\r\nBDAT 1\r\nB"
 	var wg sync.WaitGroup
-	for i := 0; i < 200; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 200 {
+		wg.Go(func() {
 			conn, err := net.Dial("tcp", ln.Addr().String())
 			if err != nil {
 				return
@@ -138,7 +135,7 @@ func TestSMTPPipelinedBDATAfterQuit(t *testing.T) {
 			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 			_, _ = conn.Write([]byte(script))
 			_, _ = io.Copy(io.Discard, conn)
-		}()
+		})
 	}
 	wg.Wait()
 

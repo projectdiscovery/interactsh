@@ -48,7 +48,7 @@ type interactshSession struct {
 	mu        sync.Mutex
 	from      string
 	to        []string
-	delivered bool
+	complete  bool
 	abandoned bool
 }
 
@@ -87,9 +87,10 @@ func (s *interactshSession) Rcpt(to string, _ *smtp.RcptOptions) error {
 }
 
 // Data keeps at most MaxBodySize bytes of the message, so a large message is
-// still recorded, truncated. The rest is read and dropped here: only a
-// message read to its end counts as delivered, and an aborted BDAT
-// transaction fails that read with smtp.ErrDataReset.
+// still recorded, truncated. It then reads and drops the rest, and sets
+// complete only when that read reaches the end: an aborted BDAT transaction
+// fails it with smtp.ErrDataReset, after a message over MaxBodySize was
+// already recorded.
 func (s *interactshSession) Data(r io.Reader) error {
 	body, err := io.ReadAll(io.LimitReader(r, s.srv.options.GetMaxBodySize()))
 	if err != nil {
@@ -105,7 +106,7 @@ func (s *interactshSession) Data(r io.Reader) error {
 		return err
 	}
 	s.mu.Lock()
-	s.delivered = true
+	s.complete = true
 	s.mu.Unlock()
 	return nil
 }
@@ -113,12 +114,12 @@ func (s *interactshSession) Data(r io.Reader) error {
 func (s *interactshSession) Reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.to) > 0 && !s.delivered {
+	if len(s.to) > 0 && !s.complete {
 		s.abandoned = true
 	}
 	s.from = ""
 	s.to = nil
-	s.delivered = false
+	s.complete = false
 }
 
 func (s *interactshSession) Logout() error {
