@@ -14,7 +14,18 @@ import (
 	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/interactsh/pkg/server/acme"
 	stringsutil "github.com/projectdiscovery/utils/strings"
+	"golang.org/x/net/netutil"
 	"gopkg.in/yaml.v3"
+)
+
+const (
+	// dnsTCPWriteTimeout bounds each write of a reply over TCP.
+	dnsTCPWriteTimeout = 2 * time.Second
+	// dnsTCPMaxConns caps concurrent DNS over TCP connections; further
+	// clients wait in the accept queue until one closes. It stays a constant,
+	// not a flag: each slot is bounded by miekg's idle timeout and 128 queries
+	// per connection, so a flag can follow if operators need one.
+	dnsTCPMaxConns = 1024
 )
 
 // DNSServer is a DNS server instance that listens on port 53.
@@ -27,6 +38,7 @@ type DNSServer struct {
 	server        *dns.Server
 	customRecords *customDNSRecords
 	TxtRecord     string // used for ACME verification
+	maxTCPConns   int
 }
 
 // NewDNSServer returns a new DNS server.
@@ -52,11 +64,13 @@ func NewDNSServer(network string, options *Options) *DNSServer {
 		nsDomains:     nsDomains,
 		timeToLive:    3600,
 		customRecords: newCustomDNSRecordsServer(options.CustomRecords, options.Domains),
+		maxTCPConns:   dnsTCPMaxConns,
 	}
 	server.server = &dns.Server{
-		Addr:    formatAddress(options.ListenIP, options.DnsPort),
-		Net:     network,
-		Handler: server,
+		Addr:         formatAddress(options.ListenIP, options.DnsPort),
+		Net:          network,
+		Handler:      server,
+		WriteTimeout: dnsTCPWriteTimeout,
 	}
 	return server
 }
@@ -67,10 +81,66 @@ func (h *DNSServer) ListenAndServe(dnsAlive chan bool) {
 	// ListenAndServe races the first query on a loaded machine, which then
 	// reads ICMP port-unreachable as "connection refused".
 	h.server.NotifyStartedFunc = func() { dnsAlive <- true }
-	if err := h.server.ListenAndServe(); err != nil {
+	if err := h.listenAndServe(); err != nil {
 		gologger.Error().Msgf("Could not listen for %s DNS on %s (%s)\n", strings.ToUpper(h.server.Net), h.server.Addr, err)
 		dnsAlive <- false
 	}
+}
+
+func (h *DNSServer) listenAndServe() error {
+	if h.server.Net != "tcp" {
+		return h.server.ListenAndServe()
+	}
+	listener, err := net.Listen(h.server.Net, h.server.Addr)
+	if err != nil {
+		return err
+	}
+	return h.serveTCP(listener)
+}
+
+// serveTCP serves DNS over TCP on listener with a cap on concurrent
+// connections and a deadline on every write. miekg/dns documents
+// Server.WriteTimeout but never applies it (miekg/dns#1559): a client that
+// stops reading would block the connection's goroutine in Write forever,
+// and its read and idle timeouts would never run.
+func (h *DNSServer) serveTCP(listener net.Listener) error {
+	h.server.Listener = &writeDeadlineListener{
+		Listener: netutil.LimitListener(listener, h.maxTCPConns),
+		timeout:  h.server.WriteTimeout,
+	}
+	return h.server.ActivateAndServe()
+}
+
+// writeDeadlineListener wraps accepted connections in writeDeadlineConn.
+type writeDeadlineListener struct {
+	net.Listener
+	timeout time.Duration
+}
+
+func (l *writeDeadlineListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &writeDeadlineConn{Conn: conn, timeout: l.timeout}, nil
+}
+
+// writeDeadlineConn sets a write deadline before every write and closes
+// the connection when a write fails, since the reply stream is then broken.
+type writeDeadlineConn struct {
+	net.Conn
+	timeout time.Duration
+}
+
+func (c *writeDeadlineConn) Write(b []byte) (int, error) {
+	if err := c.SetWriteDeadline(time.Now().Add(c.timeout)); err != nil {
+		return 0, err
+	}
+	n, err := c.Conn.Write(b)
+	if err != nil {
+		_ = c.Close()
+	}
+	return n, err
 }
 
 // ServeDNS is the default handler for DNS queries.
