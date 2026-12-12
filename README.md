@@ -827,7 +827,7 @@ The following query parameter names are supported - `body`, `header`, `status` a
 - **body** (response body)
 - **header** (response header)
 - **status** (response status code)
-- **delay** (response time)
+- **delay** (response time in seconds, at most 30)
 
 ```console
 $ curl -i 'https://hackwithautomation.com/x?status=307&body=this+is+example+body&delay=1&header=header1:value1&header=header1:value12'
