@@ -24,10 +24,10 @@ func certCheckInterval() time.Duration {
 
 // CertReloader watches a certificate/key file pair and reloads when files change on disk.
 type CertReloader struct {
-	certPath   string
-	keyPath    string
-	cert       atomic.Pointer[tls.Certificate]
-	modTimeNs  atomic.Int64
+	certPath  string
+	keyPath   string
+	cert      atomic.Pointer[tls.Certificate]
+	modTimeNs atomic.Int64
 }
 
 // NewCertReloader loads the initial certificate and returns a reloader.

@@ -45,11 +45,11 @@ func (h *ResponderServer) ListenAndServe(responderAlive chan bool) error {
 	ports := uniqueInts(append([]int{h.options.SmbPort}, responderListenPorts...))
 
 	var (
-		wg          sync.WaitGroup
-		errs        []error
-		errsMu      sync.Mutex
-		signaledUp  bool
-		signaledMu  sync.Mutex
+		wg         sync.WaitGroup
+		errs       []error
+		errsMu     sync.Mutex
+		signaledUp bool
+		signaledMu sync.Mutex
 	)
 
 	signalUp := func() {
