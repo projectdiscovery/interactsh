@@ -416,11 +416,16 @@ func writeResponseFromDynamicRequest(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
+// maxControlBodySize bounds the JSON body of a register or deregister request.
+// A request with an 8192-bit key is under 4 KiB.
+const maxControlBodySize = 64 << 10
+
 type RegisterRequest = types.RegisterRequest
 
 // registerHandler is a handler for client register requests
 func (h *HTTPServer) registerHandler(w http.ResponseWriter, req *http.Request) {
 	r := &RegisterRequest{}
+	req.Body = http.MaxBytesReader(w, req.Body, maxControlBodySize)
 	if err := json.NewDecoder(req.Body).Decode(r); err != nil {
 		gologger.Warning().Msgf("Could not decode json body: %s\n", err)
 		jsonError(w, fmt.Sprintf("could not decode json body: %s", err), http.StatusBadRequest)
@@ -460,6 +465,7 @@ type DeregisterRequest = types.DeregisterRequest
 // deregisterHandler is a handler for client deregister requests
 func (h *HTTPServer) deregisterHandler(w http.ResponseWriter, req *http.Request) {
 	r := &DeregisterRequest{}
+	req.Body = http.MaxBytesReader(w, req.Body, maxControlBodySize)
 	if err := json.NewDecoder(req.Body).Decode(r); err != nil {
 		gologger.Warning().Msgf("Could not decode json body: %s\n", err)
 		jsonError(w, fmt.Sprintf("could not decode json body: %s", err), http.StatusBadRequest)

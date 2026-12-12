@@ -2,7 +2,12 @@ package server
 
 import (
 	"bytes"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -107,4 +112,79 @@ func TestRegisteredCorrelationIDReceivesCallbacks(t *testing.T) {
 			require.Empty(t, interactions)
 		})
 	}
+}
+
+// madeUpPublicKey returns a well-formed RSA public key with a modulus of the
+// given size. The modulus is not a product of two primes: the server never
+// checks that, so it is as costly to use as a real key of that size.
+func madeUpPublicKey(t *testing.T, bits int) string {
+	t.Helper()
+	modulus := new(big.Int).Lsh(big.NewInt(1), uint(bits-1))
+	modulus.Add(modulus, big.NewInt(1))
+	pubkeyBytes, err := x509.MarshalPKIXPublicKey(&rsa.PublicKey{N: modulus, E: 65537})
+	require.NoError(t, err, "could not marshal public key")
+	return base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: pubkeyBytes}))
+}
+
+func TestRegisterBoundsKeyAndBodySize(t *testing.T) {
+	publicKey := testPublicKey(t)
+	for _, tc := range []struct {
+		name      string
+		publicKey string
+		secret    string
+		wantErr   string // "" when the registration is accepted
+	}{
+		{"largest accepted key", madeUpPublicKey(t, 8192), "test-secret", ""},
+		{"oversized key", madeUpPublicKey(t, 65536), "test-secret", "rsa key is too large"},
+		{"oversized body", publicKey, strings.Repeat("a", 128<<10), "request body too large"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTestStorage(t)
+			stats := &Metrics{}
+			h, err := NewHTTPServer(&Options{
+				Domains: []string{"example.com"}, Storage: store, Stats: stats,
+				CorrelationIdLength: 20, CorrelationIdNonceLength: 13,
+			})
+			require.NoError(t, err)
+			id := strings.Repeat("a", 20)
+			body, err := json.Marshal(RegisterRequest{
+				PublicKey: tc.publicKey, SecretKey: tc.secret, CorrelationID: id,
+			})
+			require.NoError(t, err)
+			w := httptest.NewRecorder()
+			h.nontlsserver.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/register", bytes.NewReader(body)))
+			_, lookupErr := store.GetCacheItem(id)
+			if tc.wantErr == "" {
+				require.Equal(t, http.StatusOK, w.Code)
+				require.NoError(t, lookupErr)
+				return
+			}
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			var response map[string]string
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+			require.Contains(t, response["error"], tc.wantErr)
+			require.Error(t, lookupErr, "a rejected registration must not create storage")
+			require.Zero(t, atomic.LoadInt64(&stats.Sessions))
+		})
+	}
+}
+
+func TestDeregisterBoundsBodySize(t *testing.T) {
+	store := newTestStorage(t)
+	h, err := NewHTTPServer(&Options{
+		Domains: []string{"example.com"}, Storage: store, Stats: &Metrics{},
+		CorrelationIdLength: 20, CorrelationIdNonceLength: 13,
+	})
+	require.NoError(t, err)
+	id := strings.Repeat("a", 20)
+	require.NoError(t, store.SetIDPublicKey(id, "test-secret", testPublicKey(t)))
+
+	body, err := json.Marshal(DeregisterRequest{CorrelationID: id, SecretKey: strings.Repeat("a", 128<<10)})
+	require.NoError(t, err)
+	w := httptest.NewRecorder()
+	h.nontlsserver.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/deregister", bytes.NewReader(body)))
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	var response map[string]string
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	require.Contains(t, response["error"], "too large")
 }
