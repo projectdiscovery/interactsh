@@ -191,6 +191,7 @@ func TestExtractCorrelationIDMatchesLogger(t *testing.T) {
 		id + nonce + ".sub.oast.test",
 		strings.ToUpper(id+nonce) + ".oast.test",
 		id + nonce + ".oast.test:8080",
+		"xx" + id + nonce + ".oast.test", // id behind other characters, so a window at j > 0 matches
 		"www.oast.test",
 		"",
 		id + ".oast.test", // too short to be a full unique id
