@@ -132,11 +132,11 @@ func TestRegisterBoundsKeyAndBodySize(t *testing.T) {
 		name      string
 		publicKey string
 		secret    string
-		accepted  bool
+		wantErr   string // "" when the registration is accepted
 	}{
-		{"largest accepted key", madeUpPublicKey(t, 8192), "test-secret", true},
-		{"oversized key", madeUpPublicKey(t, 65536), "test-secret", false},
-		{"oversized body", publicKey, strings.Repeat("a", 128<<10), false},
+		{"largest accepted key", madeUpPublicKey(t, 8192), "test-secret", ""},
+		{"oversized key", madeUpPublicKey(t, 65536), "test-secret", "rsa key is too large"},
+		{"oversized body", publicKey, strings.Repeat("a", 128<<10), "request body too large"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newTestStorage(t)
@@ -154,7 +154,7 @@ func TestRegisterBoundsKeyAndBodySize(t *testing.T) {
 			w := httptest.NewRecorder()
 			h.nontlsserver.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/register", bytes.NewReader(body)))
 			_, lookupErr := store.GetCacheItem(id)
-			if tc.accepted {
+			if tc.wantErr == "" {
 				require.Equal(t, http.StatusOK, w.Code)
 				require.NoError(t, lookupErr)
 				return
@@ -162,7 +162,7 @@ func TestRegisterBoundsKeyAndBodySize(t *testing.T) {
 			require.Equal(t, http.StatusBadRequest, w.Code)
 			var response map[string]string
 			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
-			require.Contains(t, response["error"], "too large")
+			require.Contains(t, response["error"], tc.wantErr)
 			require.Error(t, lookupErr, "a rejected registration must not create storage")
 			require.Zero(t, atomic.LoadInt64(&stats.Sessions))
 		})
