@@ -104,10 +104,15 @@ func (options *Options) extractCorrelationID(host string) (uniqueID, fullID stri
 	if hostOnly, _, err := net.SplitHostPort(host); err == nil {
 		host = hostOnly
 	}
+	// The windows are sliced directly rather than taken from
+	// stringsutil.SlideWithLength: that helper feeds an unbuffered channel from
+	// a goroutine, so returning on the first match would leave the goroutine,
+	// and the whole host with it, blocked forever.
+	n := options.GetIdLength()
 	parts := strings.Split(host, ".")
 	for i, part := range parts {
-		for chunk := range stringsutil.SlideWithLength(part, options.GetIdLength()) {
-			normalized := strings.ToLower(chunk)
+		for j := 0; j+n <= len(part); j++ {
+			normalized := strings.ToLower(part[j : j+n])
 			if !options.isCorrelationID(normalized) {
 				continue
 			}

@@ -1,7 +1,11 @@
 package server
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/projectdiscovery/interactsh/pkg/settings"
 	"github.com/stretchr/testify/require"
@@ -35,4 +39,43 @@ func TestIsCorrelationID_AlphabetBoundaries(t *testing.T) {
 
 	require.False(t, opts.isCorrelationID("xyzbnd"), "xid prefix must reject chars outside 0-9a-v")
 	require.False(t, opts.isCorrelationID("abclmv"), "zbase32 suffix must reject chars outside its alphabet")
+}
+
+// TestHostRoutesDoNotLeakGoroutines checks that the routes resolving the
+// correlation id from the Host header with extractCorrelationID (/f/ and an
+// unauthenticated /upload) leave no goroutine behind once a request is served.
+// Both routes are registered whether or not uploads are enabled.
+func TestHostRoutesDoNotLeakGoroutines(t *testing.T) {
+	const requests = 100
+
+	tests := []struct {
+		name   string
+		method string
+		path   string
+		status int
+	}{
+		{name: "hosted file", method: http.MethodGet, path: "/f/missing.txt", status: http.StatusNotFound},
+		{name: "unauthenticated upload", method: http.MethodPost, path: "/upload", status: http.StatusNotImplemented},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h, id, _ := uploadTestServer(t, false)
+			srv, err := NewHTTPServer(h.options)
+			require.NoError(t, err)
+
+			before := runtime.NumGoroutine()
+			for i := 0; i < requests; i++ {
+				req := httptest.NewRequest(tt.method, tt.path, nil)
+				req.Host = payloadHost(id)
+				w := httptest.NewRecorder()
+				srv.nontlsserver.Handler.ServeHTTP(w, req)
+				require.Equal(t, tt.status, w.Code)
+			}
+
+			require.Eventually(t, func() bool {
+				return runtime.NumGoroutine() < before+requests/2
+			}, 2*time.Second, 50*time.Millisecond,
+				"goroutines grew from %d to %d over %d requests", before, runtime.NumGoroutine(), requests)
+		})
+	}
 }
