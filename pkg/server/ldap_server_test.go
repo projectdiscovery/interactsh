@@ -214,7 +214,9 @@ func TestLDAPSearchDeepNestedFilterFailsFast(t *testing.T) {
 		{name: "or-invalid", tag: 0xa1, inner: []byte{0x8f, 0x00}},
 	}
 
-	const depth = 16409 // ~64 KiB message; took tens of seconds without a depth cap
+	// A filter that fits ldapMaxMessageSize (about 16 KiB) and is still far
+	// deeper than goldap's nesting limit of 100.
+	const depth = 4000
 	plainSearch := ldapSearchRequest(2, "dc=example,dc=com", berTLV(0x87, []byte("cn")))
 
 	for _, tc := range cases {
@@ -225,6 +227,7 @@ func TestLDAPSearchDeepNestedFilterFailsFast(t *testing.T) {
 			require.NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
 
 			deepSearch := ldapSearchRequest(1, "cn=d82ybn,dc=example,dc=com", nestedLDAPFilter(tc.tag, depth, tc.inner))
+			require.LessOrEqual(t, len(deepSearch), ldapMaxMessageSize)
 			start := time.Now()
 			_, err = conn.Write(deepSearch)
 			require.NoError(t, err)
