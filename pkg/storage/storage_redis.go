@@ -55,9 +55,9 @@ type RedisOptions struct {
 //
 //	<prefix>meta:{<id>}        HASH   secret, aes_key, aes_key_enc
 //	<prefix>data:{<id>}        LIST   ordered AES-encrypted interaction strings
-//	<prefix>consumers:{<id>}   SET    consumer ids currently subscribed
-//	<prefix>off:{<id>}:<cid>   STRING per-consumer read offset (integer)
-//	<prefix>seen:{<id>}:<cid>  STRING per-consumer last-seen unix nano
+//	<prefix>lastseen:{<id>}    ZSET   consumer ids scored by last poll (unix milli)
+//	<prefix>offsets:{<id>}     ZSET   consumer ids scored by absolute read offset
+//	<prefix>head:{<id>}        STRING absolute offset of the first entry in data
 type StorageRedis struct {
 	options *RedisOptions
 	client  *redis.Client
@@ -115,16 +115,36 @@ func (s *StorageRedis) dataKey(id string) string {
 	return s.options.KeyPrefix + "data:{" + id + "}"
 }
 
-func (s *StorageRedis) consumersKey(id string) string {
-	return s.options.KeyPrefix + "consumers:{" + id + "}"
+func (s *StorageRedis) lastSeenKey(id string) string {
+	return s.options.KeyPrefix + "lastseen:{" + id + "}"
 }
 
-func (s *StorageRedis) offsetKey(id, consumerID string) string {
-	return s.options.KeyPrefix + "off:{" + id + "}:" + consumerID
+func (s *StorageRedis) offsetsKey(id string) string {
+	return s.options.KeyPrefix + "offsets:{" + id + "}"
 }
 
-func (s *StorageRedis) seenKey(id, consumerID string) string {
-	return s.options.KeyPrefix + "seen:{" + id + "}:" + consumerID
+func (s *StorageRedis) headKey(id string) string {
+	return s.options.KeyPrefix + "head:{" + id + "}"
+}
+
+// consumerKeys returns the KEYS of the consumer scripts.
+func (s *StorageRedis) consumerKeys(id string) []string {
+	return []string{s.dataKey(id), s.lastSeenKey(id), s.offsetsKey(id), s.headKey(id)}
+}
+
+// keys returns every key of the id.
+func (s *StorageRedis) keys(id string) []string {
+	return append([]string{s.metaKey(id)}, s.consumerKeys(id)...)
+}
+
+// consumerScriptArgs returns the ARGV shared by the consumer scripts.
+func (s *StorageRedis) consumerScriptArgs(consumerID string) []any {
+	return []any{
+		consumerID,
+		time.Now().UnixMilli(),
+		s.options.EvictionTTL.Milliseconds(),
+		s.options.MaxSharedInteractions,
+	}
 }
 
 // ttlMillis returns the TTL in milliseconds; 0 means "no TTL".
@@ -207,7 +227,7 @@ func (s *StorageRedis) SetIDPublicKey(correlationID, secretKey, publicKey string
 
 	pipe := s.client.TxPipeline()
 	// clear any stale per-id keyspace before re-registering
-	pipe.Del(ctx, s.metaKey(correlationID), s.dataKey(correlationID), s.consumersKey(correlationID))
+	pipe.Del(ctx, s.keys(correlationID)...)
 	pipe.HSet(ctx, s.metaKey(correlationID), map[string]any{
 		"secret":      secretKey,
 		"aes_key":     aesKey,
@@ -363,29 +383,11 @@ func (s *StorageRedis) GetInteractionsWithIdForConsumer(id, consumerID string) (
 	}
 	atomic.AddUint64(&s.hitCount, 1)
 
-	now := time.Now().UnixNano()
-	evictionNanos := int64(0)
-	if s.options.EvictionTTL > 0 {
-		evictionNanos = s.options.EvictionTTL.Nanoseconds()
-	}
-
-	keys := []string{s.dataKey(id), s.consumersKey(id)}
-	args := []any{
-		consumerID,
-		now,
-		evictionNanos,
-		s.options.MaxSharedInteractions,
-		s.options.KeyPrefix + "off:{" + id + "}:",
-		s.options.KeyPrefix + "seen:{" + id + "}:",
-	}
-	raw, err := consumerReadScript.Run(ctx, s.client, keys, args...).StringSlice()
+	raw, err := consumerReadScript.Run(ctx, s.client, s.consumerKeys(id), s.consumerScriptArgs(consumerID)...).StringSlice()
 	if err != nil {
 		return nil, fmt.Errorf("redis consumer read failed: %w", err)
 	}
-	if s.shouldRefreshTTL() {
-		s.refreshTTL(ctx, s.metaKey(id), s.dataKey(id), s.consumersKey(id),
-			s.offsetKey(id, consumerID), s.seenKey(id, consumerID))
-	}
+	s.refreshTTL(ctx, s.keys(id)...)
 	if len(raw) == 0 {
 		return nil, nil
 	}
@@ -396,16 +398,7 @@ func (s *StorageRedis) GetInteractionsWithIdForConsumer(id, consumerID string) (
 // the underlying data list when possible.
 func (s *StorageRedis) RemoveConsumer(id, consumerID string) error {
 	ctx := context.Background()
-	keys := []string{s.dataKey(id), s.consumersKey(id)}
-	args := []any{
-		consumerID,
-		time.Now().UnixNano(),
-		int64(s.options.EvictionTTL),
-		s.options.MaxSharedInteractions,
-		s.options.KeyPrefix + "off:{" + id + "}:",
-		s.options.KeyPrefix + "seen:{" + id + "}:",
-	}
-	_, err := removeConsumerScript.Run(ctx, s.client, keys, args...).Result()
+	_, err := removeConsumerScript.Run(ctx, s.client, s.consumerKeys(id), s.consumerScriptArgs(consumerID)...).Result()
 	if err != nil && !errors.Is(err, redis.Nil) {
 		return fmt.Errorf("redis remove consumer failed: %w", err)
 	}
@@ -427,17 +420,7 @@ func (s *StorageRedis) RemoveID(correlationID, secret string) error {
 		return errors.New("invalid secret key passed for deregister")
 	}
 
-	consumers, err := s.client.SMembers(ctx, s.consumersKey(correlationID)).Result()
-	if err != nil && !errors.Is(err, redis.Nil) {
-		return fmt.Errorf("redis SMembers failed: %w", err)
-	}
-
-	pipe := s.client.TxPipeline()
-	pipe.Del(ctx, s.metaKey(correlationID), s.dataKey(correlationID), s.consumersKey(correlationID))
-	for _, cid := range consumers {
-		pipe.Del(ctx, s.offsetKey(correlationID, cid), s.seenKey(correlationID, cid))
-	}
-	if _, err := pipe.Exec(ctx); err != nil {
+	if err := s.client.Del(ctx, s.keys(correlationID)...).Err(); err != nil {
 		return fmt.Errorf("redis RemoveID failed: %w", err)
 	}
 	return nil
