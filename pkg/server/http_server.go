@@ -424,16 +424,20 @@ func decodeB64BodyPath(path string) []byte {
 	return nil
 }
 
-// dynamicDelay converts the delay query parameter (seconds) into a sleep that
-// still fits in the write timeout. An uncapped sleep lets one request hold a
-// connection slot until the server restarts, so the cap is half the timeout.
+// maxDynamicDelay caps the delay query parameter at half the write timeout,
+// so a delayed response still fits in it. An uncapped sleep lets one request
+// hold a connection slot until the server restarts. A variable so that tests
+// can shorten it.
+var maxDynamicDelay = httpWriteTimeout / 2
+
+// dynamicDelay converts the delay query parameter (seconds) into a sleep of
+// at most maxDynamicDelay.
 func dynamicDelay(seconds int) time.Duration {
-	const maxDelay = httpWriteTimeout / 2
 	if seconds <= 0 {
 		return 0
 	}
-	if seconds >= int(maxDelay/time.Second) {
-		return maxDelay
+	if int64(seconds) >= int64(maxDynamicDelay/time.Second) {
+		return maxDynamicDelay
 	}
 	return time.Duration(seconds) * time.Second
 }
