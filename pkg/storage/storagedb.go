@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"math"
 	"os"
 	"path/filepath"
 	"time"
@@ -287,7 +288,7 @@ func (s *StorageDB) GetInteractionsWithId(id string) ([]string, error) {
 }
 
 // GetInteractionsWithIdForConsumer returns unseen interactions for a consumer
-// using per-consumer read offsets.
+// using per-consumer read positions.
 func (s *StorageDB) GetInteractionsWithIdForConsumer(id, consumerID string) ([]string, error) {
 	item, ok := s.cache.GetIfPresent(id)
 	if !ok {
@@ -302,21 +303,25 @@ func (s *StorageDB) GetInteractionsWithIdForConsumer(id, consumerID string) ([]s
 	defer value.Unlock()
 
 	if value.ReadOffsets == nil {
-		value.ReadOffsets = make(map[string]int)
+		value.ReadOffsets = make(map[string]uint64)
 	}
 	if value.LastSeen == nil {
 		value.LastSeen = make(map[string]time.Time)
 	}
 
-	total := s.dataLen(value)
-	offset := min(value.ReadOffsets[consumerID], total)
+	// A position below the head, including the zero position of a new
+	// consumer, means its next records were dropped: read from the oldest.
+	from := 0
+	if pos := value.ReadOffsets[consumerID]; pos > value.sharedHead {
+		from = int(pos - value.sharedHead)
+	}
 
-	unseen, err := s.sharedRecords(value, id, offset)
+	unseen, err := s.sharedRecords(value, id, from)
 	if err != nil {
 		return nil, err
 	}
 
-	value.ReadOffsets[consumerID] = total
+	value.ReadOffsets[consumerID] = value.sharedHead + uint64(s.dataLen(value))
 	value.LastSeen[consumerID] = time.Now()
 
 	s.evictAndEnforceBuffer(value, id)
@@ -324,7 +329,7 @@ func (s *StorageDB) GetInteractionsWithIdForConsumer(id, consumerID string) ([]s
 	return unseen, nil
 }
 
-// RemoveConsumer removes a consumer's read offset and compacts consumed data.
+// RemoveConsumer removes a consumer's read position and compacts consumed data.
 func (s *StorageDB) RemoveConsumer(id, consumerID string) error {
 	item, ok := s.cache.GetIfPresent(id)
 	if !ok {
@@ -356,14 +361,12 @@ func (s *StorageDB) compactConsumedData(value *CorrelationData, id string) {
 		return
 	}
 
-	minOffset := -1
-	for _, off := range value.ReadOffsets {
-		if minOffset < 0 || off < minOffset {
-			minOffset = off
-		}
+	minPos := uint64(math.MaxUint64)
+	for _, pos := range value.ReadOffsets {
+		minPos = min(minPos, pos)
 	}
-	if minOffset > 0 {
-		s.applyTrim(value, id, minOffset)
+	if minPos > value.sharedHead {
+		s.applyTrim(value, id, int(minPos-value.sharedHead))
 	}
 	s.enforceMaxBuffer(value, id)
 }
@@ -398,7 +401,9 @@ func (s *StorageDB) enforceMaxBuffer(value *CorrelationData, id string) {
 	}
 }
 
-// applyTrim drops the trimCount oldest interactions of a shared bucket.
+// applyTrim drops the trimCount oldest interactions of a shared bucket. It
+// only advances the head: consumer positions are sequence numbers, so they
+// stay valid without being touched.
 func (s *StorageDB) applyTrim(value *CorrelationData, id string, trimCount int) {
 	trimCount = min(trimCount, s.dataLen(value))
 
@@ -416,7 +421,6 @@ func (s *StorageDB) applyTrim(value *CorrelationData, id string, trimCount int) 
 		for i := range trimCount {
 			value.sharedSize -= value.sharedSizes[i]
 		}
-		value.sharedHead += uint64(trimCount)
 		value.sharedSizes = value.sharedSizes[trimCount:]
 		if len(value.sharedSizes) == 0 {
 			value.sharedSizes = nil
@@ -432,12 +436,9 @@ func (s *StorageDB) applyTrim(value *CorrelationData, id string, trimCount int) 
 			value.Data = nil
 		}
 	}
+	value.sharedHead += uint64(trimCount)
 	if s.dataLen(value) == 0 {
 		value.sharedSize = 0
-	}
-
-	for cid, off := range value.ReadOffsets {
-		value.ReadOffsets[cid] = max(off-trimCount, 0)
 	}
 }
 
