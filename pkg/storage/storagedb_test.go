@@ -443,3 +443,43 @@ func TestStorageSessionSizeLimit(t *testing.T) {
 		})
 	}
 }
+
+// TestStorageSessionSizeLimitTakesOneLargeInteraction verifies that an empty
+// buffer takes one interaction larger than MaxSessionSize, so that raising
+// -max-body-size past it does not drop exactly those bodies, and that nothing
+// else is buffered until a poll.
+func TestStorageSessionSizeLimitTakesOneLargeInteraction(t *testing.T) {
+	tests := []struct {
+		name   string
+		dbPath string
+	}{
+		{name: "memory"},
+		{name: "disk", dbPath: t.TempDir()},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db, err := New(&Options{EvictionTTL: time.Hour, DbPath: tt.dbPath, MaxSessionSize: 4096})
+			require.NoError(t, err)
+			defer func() {
+				_ = db.Close()
+			}()
+
+			priv, pub := generateRSAKeyPair(t)
+			secret := uuid.New().String()
+			correlationID := xid.New().String()
+			require.NoError(t, db.SetIDPublicKey(correlationID, secret, pub))
+
+			large := bytes.Repeat([]byte("a"), 10000)
+			require.NoError(t, db.AddInteraction(correlationID, large))
+			require.ErrorIs(t, db.AddInteraction(correlationID, []byte("b")), ErrSessionBufferFull)
+			require.ErrorIs(t, db.AddInteraction(correlationID, large), ErrSessionBufferFull)
+
+			data, key, err := db.GetInteractions(correlationID, secret)
+			require.NoError(t, err)
+			require.Len(t, data, 1)
+			require.Equal(t, large, clientDecrypt(t, priv, key, data[0]))
+
+			require.NoError(t, db.AddInteraction(correlationID, large), "a poll must free the buffer")
+		})
+	}
+}

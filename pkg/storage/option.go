@@ -16,9 +16,11 @@ type Options struct {
 	MaxSharedInteractions int
 	EvictionStrategy      EvictionStrategy
 	// MaxSessionSize caps the bytes of interaction data buffered for one
-	// correlation-id until it is polled. An interaction that would take the
-	// buffer past it is rejected with ErrSessionBufferFull. Zero or less
-	// means defaultMaxSessionSize.
+	// correlation-id until it is polled. An interaction that would take a
+	// non-empty buffer past it is rejected with ErrSessionBufferFull; an
+	// empty buffer always takes one, so a session holds at most
+	// MaxSessionSize plus one interaction. Zero or less means
+	// defaultMaxSessionSize.
 	MaxSessionSize int
 	// OnRemoval is called for each client session removed from cache
 	// (deregistration, TTL expiry, size eviction, or cache close).

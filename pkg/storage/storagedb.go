@@ -186,7 +186,7 @@ func (s *StorageDB) AddInteraction(correlationID string, data []byte) error {
 
 		value.Lock()
 		defer value.Unlock()
-		if value.dataSize+len(data) > s.Options.MaxSessionSize {
+		if value.dataSize > 0 && value.dataSize+len(data) > s.Options.MaxSessionSize {
 			return ErrSessionBufferFull
 		}
 		existingData, _ := s.db.Get([]byte(correlationID), nil)
@@ -196,7 +196,7 @@ func (s *StorageDB) AddInteraction(correlationID string, data []byte) error {
 	} else {
 		value.Lock()
 		defer value.Unlock()
-		if value.dataSize+len(data) > s.Options.MaxSessionSize {
+		if value.dataSize > 0 && value.dataSize+len(data) > s.Options.MaxSessionSize {
 			return ErrSessionBufferFull
 		}
 		value.Data = append(value.Data, string(data))
