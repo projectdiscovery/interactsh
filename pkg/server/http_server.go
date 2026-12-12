@@ -147,19 +147,20 @@ func (h *HTTPServer) logger(handler http.Handler) http.HandlerFunc {
 		reqString := string(req)
 
 		gologger.Debug().Msgf("New HTTP request: \n\n%s\n", reqString)
-		rec := httptest.NewRecorder()
+		rec := &responseRecorder{ResponseRecorder: httptest.NewRecorder(), w: w, limit: h.options.GetMaxBodySize()}
 		handler.ServeHTTP(rec, r)
 
-		resp, _ := httputil.DumpResponse(rec.Result(), true)
-		respString := string(resp)
+		respString := rec.dump()
 
-		for k, v := range rec.Header() {
-			w.Header()[k] = v
+		if !rec.streaming {
+			for k, v := range rec.Header() {
+				w.Header()[k] = v
+			}
+			data := rec.Body.Bytes()
+
+			w.WriteHeader(rec.Result().StatusCode)
+			_, _ = w.Write(data)
 		}
-		data := rec.Body.Bytes()
-
-		w.WriteHeader(rec.Result().StatusCode)
-		_, _ = w.Write(data)
 
 		var host string
 		// Check if the client's ip should be taken from a custom header (eg reverse proxy)
@@ -222,6 +223,58 @@ func (h *HTTPServer) logger(handler http.Handler) http.HandlerFunc {
 			}
 		}
 	}
+}
+
+// responseRecorder records a response for the interaction log. It buffers the
+// response until the body grows past limit bytes; from then on it sends the
+// headers and the buffered bytes to the client and streams the rest, so a
+// large response (a file served from -http-directory) is not held in memory,
+// and only its first limit bytes are kept in the record.
+type responseRecorder struct {
+	*httptest.ResponseRecorder
+	w         http.ResponseWriter
+	limit     int64
+	streaming bool
+}
+
+func (r *responseRecorder) Write(p []byte) (int, error) {
+	if r.streaming {
+		return r.w.Write(p)
+	}
+	if int64(r.Body.Len()+len(p)) <= r.limit {
+		return r.ResponseRecorder.Write(p)
+	}
+	keep := r.limit - int64(r.Body.Len())
+	_, _ = r.ResponseRecorder.Write(p[:keep])
+	r.streaming = true
+	for k, v := range r.Header() {
+		r.w.Header()[k] = v
+	}
+	r.w.WriteHeader(r.Code)
+	if _, err := r.w.Write(r.Body.Bytes()); err != nil {
+		return 0, err
+	}
+	if _, err := r.w.Write(p[keep:]); err != nil {
+		return int(keep), err
+	}
+	return len(p), nil
+}
+
+// WriteString overrides the method promoted from the embedded
+// httptest.ResponseRecorder, which would bypass the limit in Write.
+func (r *responseRecorder) WriteString(s string) (int, error) {
+	return r.Write([]byte(s))
+}
+
+// dump returns the response as the interaction records it. A streamed
+// response keeps its headers and the first limit bytes of its body.
+func (r *responseRecorder) dump() string {
+	if !r.streaming {
+		resp, _ := httputil.DumpResponse(r.Result(), true)
+		return string(resp)
+	}
+	resp, _ := httputil.DumpResponse(r.Result(), false)
+	return string(resp) + r.Body.String()
 }
 
 func httpProtocol(r *http.Request) string {
