@@ -367,7 +367,7 @@ func (h *HTTPServer) defaultHandler(w http.ResponseWriter, req *http.Request) {
 			}
 			if delay := values.Get("delay"); delay != "" {
 				if parsed, err := strconv.Atoi(delay); err == nil {
-					time.Sleep(time.Duration(parsed) * time.Second)
+					time.Sleep(dynamicDelay(parsed))
 				}
 			}
 			if status := values.Get("status"); status != "" {
@@ -424,6 +424,20 @@ func decodeB64BodyPath(path string) []byte {
 	return nil
 }
 
+// dynamicDelay converts the delay query parameter (seconds) into a sleep that
+// still fits in the write timeout. An uncapped sleep lets one request hold a
+// connection slot until the server restarts, so the cap is half the timeout.
+func dynamicDelay(seconds int) time.Duration {
+	const maxDelay = httpWriteTimeout / 2
+	if seconds <= 0 {
+		return 0
+	}
+	if seconds >= int(maxDelay/time.Second) {
+		return maxDelay
+	}
+	return time.Duration(seconds) * time.Second
+}
+
 // writeResponseFromDynamicRequest writes a response to http.ResponseWriter
 // based on dynamic data from HTTP URL Query parameters.
 //
@@ -445,7 +459,7 @@ func writeResponseFromDynamicRequest(w http.ResponseWriter, req *http.Request) {
 	}
 	if delay := values.Get("delay"); delay != "" {
 		parsed, _ := strconv.Atoi(delay)
-		time.Sleep(time.Duration(parsed) * time.Second)
+		time.Sleep(dynamicDelay(parsed))
 	}
 	if status := values.Get("status"); status != "" {
 		parsed, _ := strconv.Atoi(status)

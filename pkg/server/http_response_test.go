@@ -3,12 +3,14 @@ package server
 import (
 	"encoding/json"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/projectdiscovery/interactsh/pkg/storage"
 	"github.com/stretchr/testify/require"
@@ -182,4 +184,23 @@ func TestWriteResponseFromDynamicRequestB64PathAndBodyKeepOrder(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "hi there!", string(body))
 	require.Equal(t, http.StatusTeapot, w.Result().StatusCode)
+}
+
+func TestDynamicDelayFitsInWriteTimeout(t *testing.T) {
+	for _, seconds := range []int{math.MaxInt, math.MaxInt64 / int(time.Second), 100000, int(httpWriteTimeout / time.Second)} {
+		require.LessOrEqual(t, dynamicDelay(seconds), httpWriteTimeout/2, "delay=%d", seconds)
+	}
+	require.Equal(t, 2*time.Second, dynamicDelay(2))
+	require.Zero(t, dynamicDelay(-5))
+}
+
+func TestWriteResponseFromDynamicRequestSmallDelayIsHonored(t *testing.T) {
+	// httpWriteTimeout is a constant, so only the uncapped path runs end to end;
+	// the cap is covered by TestDynamicDelayFitsInWriteTimeout.
+	req := httptest.NewRequest(http.MethodGet, "/?delay=1&body=ok", nil)
+	rec := httptest.NewRecorder()
+	start := time.Now()
+	writeResponseFromDynamicRequest(rec, req)
+	require.GreaterOrEqual(t, time.Since(start), time.Second)
+	require.Equal(t, "ok", rec.Body.String())
 }
