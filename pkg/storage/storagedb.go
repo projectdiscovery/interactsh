@@ -7,9 +7,10 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
+	"math"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/goburrow/cache"
@@ -19,6 +20,7 @@ import (
 	"github.com/rs/xid"
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/opt"
+	"github.com/syndtr/goleveldb/leveldb/util"
 	"go.uber.org/multierr"
 )
 
@@ -35,6 +37,9 @@ type StorageDB struct {
 func New(options *Options) (*StorageDB, error) {
 	if options.MaxSharedInteractions <= 0 {
 		options.MaxSharedInteractions = defaultMaxSharedInteractions
+	}
+	if options.MaxSharedBytes <= 0 {
+		options.MaxSharedBytes = defaultMaxSharedBytes
 	}
 	storageDB := &StorageDB{Options: options}
 	cacheOptions := []cache.Option{
@@ -82,6 +87,7 @@ func (s *StorageDB) onCacheRemoval(key cache.Key, value cache.Value) {
 	}
 	if s.Options.UseDisk() && s.db != nil {
 		_ = s.db.Delete([]byte(k), &opt.WriteOptions{})
+		s.deleteSharedRecords(k)
 	}
 	cd, _ := value.(*CorrelationData)
 	// Only fire for client sessions (entries with a SecretKey),
@@ -194,7 +200,9 @@ func (s *StorageDB) AddInteraction(correlationID string, data []byte) error {
 	return nil
 }
 
-// AddInteractionWithId adds an interaction data to the id bucket
+// AddInteractionWithId adds an interaction data to the id bucket. The bucket
+// keeps at most MaxSharedInteractions interactions and MaxSharedBytes bytes,
+// dropping the oldest ones, whether or not anyone polls it.
 func (s *StorageDB) AddInteractionWithId(id string, data []byte) error {
 	if len(data) == 0 {
 		return nil
@@ -220,15 +228,22 @@ func (s *StorageDB) AddInteractionWithId(id string, data []byte) error {
 		}
 
 		value.Lock()
-		existingData, _ := s.db.Get([]byte(id), nil)
-		_ = s.db.Put([]byte(id), AppendMany("\n", existingData, []byte(ct)), nil)
-		value.Unlock()
+		defer value.Unlock()
+		// Each record has its own key, so that storing one does not
+		// rewrite the whole bucket.
+		seq := value.sharedHead + uint64(len(value.sharedSizes))
+		if err := s.db.Put(sharedRecordKey(id, seq), []byte(ct), nil); err != nil {
+			return errors.Wrap(err, "could not store event data")
+		}
+		value.sharedSizes = append(value.sharedSizes, len(ct))
+		value.sharedSize += len(ct)
 	} else {
 		value.Lock()
+		defer value.Unlock()
 		value.Data = append(value.Data, string(data))
-		value.Unlock()
+		value.sharedSize += len(data)
 	}
-
+	s.enforceMaxBuffer(value, id)
 	return nil
 }
 
@@ -260,11 +275,20 @@ func (s *StorageDB) GetInteractionsWithId(id string) ([]string, error) {
 	if !ok {
 		return nil, errors.New("invalid id cache value found")
 	}
-	return s.getInteractions(value, id)
+
+	value.Lock()
+	defer value.Unlock()
+
+	data, err := s.sharedRecords(value, id, 0)
+	if err != nil {
+		return nil, err
+	}
+	s.applyTrim(value, id, s.dataLen(value))
+	return data, nil
 }
 
 // GetInteractionsWithIdForConsumer returns unseen interactions for a consumer
-// using per-consumer read offsets.
+// using per-consumer read positions.
 func (s *StorageDB) GetInteractionsWithIdForConsumer(id, consumerID string) ([]string, error) {
 	item, ok := s.cache.GetIfPresent(id)
 	if !ok {
@@ -279,40 +303,25 @@ func (s *StorageDB) GetInteractionsWithIdForConsumer(id, consumerID string) ([]s
 	defer value.Unlock()
 
 	if value.ReadOffsets == nil {
-		value.ReadOffsets = make(map[string]int)
+		value.ReadOffsets = make(map[string]uint64)
 	}
 	if value.LastSeen == nil {
 		value.LastSeen = make(map[string]time.Time)
 	}
 
-	var allData []string
-	switch {
-	case s.Options.UseDisk():
-		raw, err := s.db.Get([]byte(id), nil)
-		if err != nil {
-			if errors.Is(err, leveldb.ErrNotFound) {
-				return nil, nil
-			}
-			return nil, err
-		}
-		for _, d := range bytes.Split(raw, []byte("\n")) {
-			if len(d) > 0 {
-				allData = append(allData, string(d))
-			}
-		}
-	default:
-		allData = value.Data
+	// A position below the head, including the zero position of a new
+	// consumer, means its next records were dropped: read from the oldest.
+	from := 0
+	if pos := value.ReadOffsets[consumerID]; pos > value.sharedHead {
+		from = int(pos - value.sharedHead)
 	}
 
-	offset := min(value.ReadOffsets[consumerID], len(allData))
-
-	var unseen []string
-	if offset < len(allData) {
-		unseen = make([]string, len(allData)-offset)
-		copy(unseen, allData[offset:])
+	unseen, err := s.sharedRecords(value, id, from)
+	if err != nil {
+		return nil, err
 	}
 
-	value.ReadOffsets[consumerID] = len(allData)
+	value.ReadOffsets[consumerID] = value.sharedHead + uint64(s.dataLen(value))
 	value.LastSeen[consumerID] = time.Now()
 
 	s.evictAndEnforceBuffer(value, id)
@@ -320,7 +329,7 @@ func (s *StorageDB) GetInteractionsWithIdForConsumer(id, consumerID string) ([]s
 	return unseen, nil
 }
 
-// RemoveConsumer removes a consumer's read offset and compacts consumed data.
+// RemoveConsumer removes a consumer's read position and compacts consumed data.
 func (s *StorageDB) RemoveConsumer(id, consumerID string) error {
 	item, ok := s.cache.GetIfPresent(id)
 	if !ok {
@@ -352,14 +361,12 @@ func (s *StorageDB) compactConsumedData(value *CorrelationData, id string) {
 		return
 	}
 
-	minOffset := -1
-	for _, off := range value.ReadOffsets {
-		if minOffset < 0 || off < minOffset {
-			minOffset = off
-		}
+	minPos := uint64(math.MaxUint64)
+	for _, pos := range value.ReadOffsets {
+		minPos = min(minPos, pos)
 	}
-	if minOffset > 0 {
-		s.applyTrim(value, id, minOffset)
+	if minPos > value.sharedHead {
+		s.applyTrim(value, id, int(minPos-value.sharedHead))
 	}
 	s.enforceMaxBuffer(value, id)
 }
@@ -376,69 +383,127 @@ func (s *StorageDB) evictStaleConsumers(value *CorrelationData, id string) {
 	}
 
 	if len(value.ReadOffsets) == 0 {
-		value.Data = nil
-		if s.Options.UseDisk() {
-			_ = s.db.Delete([]byte(id), nil)
-		}
+		s.applyTrim(value, id, s.dataLen(value))
 	}
 }
 
+// enforceMaxBuffer drops the oldest interactions of a shared bucket until it
+// holds at most MaxSharedInteractions interactions and MaxSharedBytes bytes.
 func (s *StorageDB) enforceMaxBuffer(value *CorrelationData, id string) {
-	dataLen := s.dataLen(value, id)
-	if dataLen <= s.Options.MaxSharedInteractions {
-		return
+	dataLen := s.dataLen(value)
+	size := value.sharedSize
+	trimCount := 0
+	for ; trimCount < dataLen && (dataLen-trimCount > s.Options.MaxSharedInteractions || size > s.Options.MaxSharedBytes); trimCount++ {
+		size -= s.recordSize(value, trimCount)
 	}
-	excess := dataLen - s.Options.MaxSharedInteractions
-	s.applyTrim(value, id, excess)
+	if trimCount > 0 {
+		s.applyTrim(value, id, trimCount)
+	}
 }
 
+// applyTrim drops the trimCount oldest interactions of a shared bucket. It
+// only advances the head: consumer positions are sequence numbers, so they
+// stay valid without being touched.
 func (s *StorageDB) applyTrim(value *CorrelationData, id string, trimCount int) {
+	trimCount = min(trimCount, s.dataLen(value))
+
 	switch {
 	case s.Options.UseDisk():
-		raw, err := s.db.Get([]byte(id), nil)
-		if err != nil {
+		batch := new(leveldb.Batch)
+		for i := range trimCount {
+			batch.Delete(sharedRecordKey(id, value.sharedHead+uint64(i)))
+		}
+		// keep the records and their accounting if they could not be
+		// deleted, so that none is left on disk without being tracked
+		if err := s.db.Write(batch, nil); err != nil {
 			return
 		}
-		var allData []string
-		for _, d := range bytes.Split(raw, []byte("\n")) {
-			if len(d) > 0 {
-				allData = append(allData, string(d))
-			}
+		for i := range trimCount {
+			value.sharedSize -= value.sharedSizes[i]
 		}
-		if trimCount >= len(allData) {
-			_ = s.db.Delete([]byte(id), nil)
-		} else {
-			remaining := allData[trimCount:]
-			_ = s.db.Put([]byte(id), []byte(strings.Join(remaining, "\n")), nil)
+		value.sharedSizes = value.sharedSizes[trimCount:]
+		if len(value.sharedSizes) == 0 {
+			value.sharedSizes = nil
 		}
 	default:
-		if trimCount >= len(value.Data) {
+		for _, d := range value.Data[:trimCount] {
+			value.sharedSize -= len(d)
+		}
+		// clear the dropped strings so the backing array does not keep them alive
+		clear(value.Data[:trimCount])
+		value.Data = value.Data[trimCount:]
+		if len(value.Data) == 0 {
 			value.Data = nil
-		} else {
-			value.Data = value.Data[trimCount:]
 		}
 	}
-
-	for cid, off := range value.ReadOffsets {
-		value.ReadOffsets[cid] = max(off-trimCount, 0)
+	value.sharedHead += uint64(trimCount)
+	if s.dataLen(value) == 0 {
+		value.sharedSize = 0
 	}
 }
 
-func (s *StorageDB) dataLen(value *CorrelationData, id string) int {
+// dataLen returns the number of interactions in a shared bucket.
+func (s *StorageDB) dataLen(value *CorrelationData) int {
 	if s.Options.UseDisk() {
-		raw, err := s.db.Get([]byte(id), nil)
-		if err != nil {
-			return 0
-		}
-		count := 0
-		for _, d := range bytes.Split(raw, []byte("\n")) {
-			if len(d) > 0 {
-				count++
-			}
-		}
-		return count
+		return len(value.sharedSizes)
 	}
 	return len(value.Data)
+}
+
+// recordSize returns the size in bytes of interaction i of a shared bucket.
+func (s *StorageDB) recordSize(value *CorrelationData, i int) int {
+	if s.Options.UseDisk() {
+		return value.sharedSizes[i]
+	}
+	return len(value.Data[i])
+}
+
+// sharedRecords returns the interactions of a shared bucket from index from
+// on, or nil when there are none.
+func (s *StorageDB) sharedRecords(value *CorrelationData, id string, from int) ([]string, error) {
+	dataLen := s.dataLen(value)
+	if from >= dataLen {
+		return nil, nil
+	}
+	if !s.Options.UseDisk() {
+		data := make([]string, dataLen-from)
+		copy(data, value.Data[from:])
+		return data, nil
+	}
+
+	iter := s.db.NewIterator(&util.Range{
+		Start: sharedRecordKey(id, value.sharedHead+uint64(from)),
+		Limit: sharedRecordKey(id, value.sharedHead+uint64(dataLen)),
+	}, nil)
+	defer iter.Release()
+
+	data := make([]string, 0, dataLen-from)
+	for iter.Next() {
+		data = append(data, string(iter.Value()))
+	}
+	return data, iter.Error()
+}
+
+// sharedRecordKey returns the disk key of interaction seq of shared bucket id.
+// Ids never contain a NUL byte, so these keys do not collide with the key
+// under which the interactions of a correlation-id are stored.
+func sharedRecordKey(id string, seq uint64) []byte {
+	key := append([]byte(id), 0)
+	return binary.BigEndian.AppendUint64(key, seq)
+}
+
+// deleteSharedRecords removes the interactions of shared bucket id from disk.
+func (s *StorageDB) deleteSharedRecords(id string) {
+	iter := s.db.NewIterator(util.BytesPrefix(append([]byte(id), 0)), nil)
+	defer iter.Release()
+
+	batch := new(leveldb.Batch)
+	for iter.Next() {
+		batch.Delete(bytes.Clone(iter.Key()))
+	}
+	if batch.Len() > 0 {
+		_ = s.db.Write(batch, nil)
+	}
 }
 
 // RemoveID removes data for a correlation ID and data related to it.
