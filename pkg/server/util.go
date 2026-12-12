@@ -2,12 +2,14 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"iter"
 	"net"
 	"strconv"
 	"strings"
 
 	"github.com/projectdiscovery/gologger"
+	"github.com/projectdiscovery/interactsh/pkg/storage"
 	stringsutil "github.com/projectdiscovery/utils/strings"
 )
 
@@ -82,6 +84,9 @@ const (
 // registered session.
 func (options *Options) isRegisteredCorrelationID(correlationID string) bool {
 	_, err := options.Storage.GetCacheItem(correlationID)
+	if err != nil && !errors.Is(err, storage.ErrCorrelationIdNotFound) {
+		gologger.Warning().Msgf("Could not look up correlation id %s: %s\n", correlationID, err)
+	}
 	return err == nil
 }
 

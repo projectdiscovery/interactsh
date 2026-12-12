@@ -212,7 +212,7 @@ func (h *HTTPServer) logger(handler http.Handler) http.HandlerFunc {
 			if hostOnly, _, err := net.SplitHostPort(r.Host); err == nil {
 				requestHost = hostOnly
 			}
-			if len(requestHost) > maxHostLength {
+			if len(strings.TrimSuffix(requestHost, ".")) > maxHostLength {
 				return
 			}
 			parts := strings.Split(r.Host, ".")

@@ -279,6 +279,7 @@ func TestHTTPInteractionStoredOncePerUniqueID(t *testing.T) {
 		{name: "same id in several labels", host: strings.Repeat(id+nonce+".", 5) + domain, expectStored: 1},
 		{name: "same correlation id with different nonces", host: uniqueIDs[0] + "." + uniqueIDs[1] + "." + domain, expectStored: 2},
 		{name: "id at the end of a 253-byte host", host: longHost, expectStored: 1},
+		{name: "id at the end of a 253-byte host with a trailing dot", host: longHost + ".", expectStored: 1},
 		{name: "unregistered id-shaped label", host: strings.Repeat("a", 63) + "." + domain, expectStored: 0},
 		{name: "scan everywhere, same id in the body", host: domain, body: strings.Repeat(id+nonce+"\n", 5), scanEverywhere: true, expectStored: 1},
 		{name: "scan everywhere, more unique ids than the cap", host: domain, body: strings.Join(uniqueIDs, "\n"), scanEverywhere: true, expectStored: maxRequestInteractions},

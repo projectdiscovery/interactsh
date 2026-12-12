@@ -516,15 +516,15 @@ func (s *StorageDB) ListUploads(correlationID string) ([]UploadedFile, bool) {
 	return files, true
 }
 
-// GetCacheItem returns an item as is
+// GetCacheItem returns an item as is, or ErrCorrelationIdNotFound on a miss.
 func (s *StorageDB) GetCacheItem(token string) (*CorrelationData, error) {
 	item, ok := s.cache.GetIfPresent(token)
 	if !ok {
-		return nil, errors.New("cache item not found")
+		return nil, ErrCorrelationIdNotFound
 	}
 	value, ok := item.(*CorrelationData)
 	if !ok {
-		return nil, errors.New("cache item not found")
+		return nil, ErrCorrelationIdNotFound
 	}
 	return value, nil
 }

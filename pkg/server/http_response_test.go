@@ -44,7 +44,7 @@ func newLoggedHTTPServer(t *testing.T, opts *Options) (*HTTPServer, *recordingSt
 	t.Helper()
 	store := &recordingStorage{Storage: newTestStorage(t)}
 	// Only ids of a registered correlation id are recorded; the tests use
-	// unique ids of "abc" (abc123, abc345).
+	// the unique id abc345 of "abc".
 	registerTestKey(t, store, "abc")
 	opts.Domains = []string{"example.com"}
 	opts.Storage = store
