@@ -374,7 +374,7 @@ func TestDNSServerTCPConnectionLimit(t *testing.T) {
 	dnsServer.maxTCPConns = 1
 	alive := make(chan bool, 2)
 	go dnsServer.ListenAndServe(alive)
-	<-alive
+	require.True(t, <-alive, "DNS server failed to start")
 	t.Cleanup(func() { _ = dnsServer.server.Shutdown() })
 	addr := formatAddress(opts.ListenIP, opts.DnsPort)
 

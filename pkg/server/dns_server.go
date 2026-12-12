@@ -22,7 +22,9 @@ const (
 	// dnsTCPWriteTimeout bounds each write of a reply over TCP.
 	dnsTCPWriteTimeout = 2 * time.Second
 	// dnsTCPMaxConns caps concurrent DNS over TCP connections; further
-	// clients wait in the accept queue until one closes.
+	// clients wait in the accept queue until one closes. It stays a constant,
+	// not a flag: each slot is bounded by miekg's idle timeout and 128 queries
+	// per connection, so a flag can follow if operators need one.
 	dnsTCPMaxConns = 1024
 )
 
