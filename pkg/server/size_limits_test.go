@@ -106,6 +106,8 @@ func TestHTTPDirectoryResponseIsTruncated(t *testing.T) {
 			interactions := rootTLDInteractions(t, store, "example.com")
 			require.Len(t, interactions, 1)
 			require.Equal(t, tc.expectStored, strings.Count(interactions[0].RawResponse, "<"))
+			require.True(t, strings.HasPrefix(interactions[0].RawResponse, "HTTP/1.1 200 OK\r\n"))
+			require.Contains(t, interactions[0].RawResponse, "Content-Type: text/plain; charset=utf-8\r\n")
 		})
 	}
 }
