@@ -347,12 +347,13 @@ func (h *DNSServer) handleInteraction(domain string, w dns.ResponseWriter, r *dn
 		}, uniqueID[:h.options.CorrelationIdLength])
 	}
 
+	matches := newRequestInteractions()
 	if h.options.ScanEverywhere {
 		chunks := stringsutil.SplitAny(requestMsg, ".\n\t\"'")
 		for _, chunk := range chunks {
-			for part := range stringsutil.SlideWithLength(chunk, h.options.GetIdLength()) {
+			for part, wholeToken := range matches.windows(chunk, h.options.GetIdLength()) {
 				normalizedPart := strings.ToLower(part)
-				if h.options.isCorrelationID(normalizedPart) {
+				if h.options.isCorrelationID(normalizedPart) && matches.accept(h.options, normalizedPart, wholeToken) {
 					storeMatch(normalizedPart, part)
 				}
 			}
@@ -362,9 +363,9 @@ func (h *DNSServer) handleInteraction(domain string, w dns.ResponseWriter, r *dn
 
 	parts := strings.Split(domain, ".")
 	for i, part := range parts {
-		for partChunk := range stringsutil.SlideWithLength(part, h.options.GetIdLength()) {
+		for partChunk, wholeToken := range matches.windows(part, h.options.GetIdLength()) {
 			normalizedPartChunk := strings.ToLower(partChunk)
-			if !h.options.isCorrelationID(normalizedPartChunk) {
+			if !h.options.isCorrelationID(normalizedPartChunk) || !matches.accept(h.options, normalizedPartChunk, wholeToken) {
 				continue
 			}
 			fullID := part

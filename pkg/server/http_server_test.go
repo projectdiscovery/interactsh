@@ -7,11 +7,14 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"io"
+	mathrand "math/rand"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -249,6 +252,159 @@ func TestWriteResponseFromDynamicRequestB64Path(t *testing.T) {
 			body, err := io.ReadAll(w.Result().Body)
 			require.NoError(t, err)
 			require.Equal(t, tt.want, body)
+		})
+	}
+}
+
+// A request is encoded and stored once per unique id it names, for at most
+// maxRequestInteractions unique ids, and never for ids of no session.
+func TestHTTPInteractionStoredOncePerUniqueID(t *testing.T) {
+	const (
+		id     = "c6rj61aciaeutn2ae680"
+		nonce  = "cg5ugboyyyyyn"
+		domain = "example.com"
+	)
+	uniqueIDs := testUniqueIDs(id+"cg5ugboyyyy", 100)
+	suffix := "." + id + nonce + "." + domain
+	longHost := testIDShapedText(maxHostLength-len(suffix)) + suffix
+	cases := []struct {
+		name           string
+		host           string
+		body           string
+		scanEverywhere bool
+		expectStored   int
+	}{
+		{name: "single id", host: id + nonce + "." + domain, expectStored: 1},
+		{name: "id with a port", host: id + nonce + "." + domain + ":8080", expectStored: 1},
+		{name: "same id in several labels", host: strings.Repeat(id+nonce+".", 5) + domain, expectStored: 1},
+		{name: "same correlation id with different nonces", host: uniqueIDs[0] + "." + uniqueIDs[1] + "." + domain, expectStored: 2},
+		{name: "id at the end of a 253-byte host", host: longHost, expectStored: 1},
+		{name: "id at the end of a 253-byte host with a trailing dot", host: longHost + ".", expectStored: 1},
+		{name: "unregistered id-shaped label", host: strings.Repeat("a", 63) + "." + domain, expectStored: 0},
+		{name: "scan everywhere, same id in the body", host: domain, body: strings.Repeat(id+nonce+"\n", 5), scanEverywhere: true, expectStored: 1},
+		{name: "scan everywhere, more unique ids than the cap", host: domain, body: strings.Join(uniqueIDs, "\n"), scanEverywhere: true, expectStored: maxRequestInteractions},
+		{name: "scan everywhere, unregistered id-shaped body", host: domain, body: strings.Repeat("a", 4096), scanEverywhere: true, expectStored: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &countingStorage{Storage: newTestStorage(t)}
+			registerTestKey(t, store, id)
+
+			h, err := NewHTTPServer(&Options{
+				Domains:                  []string{domain},
+				Storage:                  store,
+				ScanEverywhere:           tc.scanEverywhere,
+				OriginURL:                "*",
+				CorrelationIdLength:      20,
+				CorrelationIdNonceLength: 13,
+				Stats:                    &Metrics{},
+			})
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodPost, "http://"+domain+"/", strings.NewReader(tc.body))
+			req.Host = tc.host
+			h.nontlsserver.Handler.ServeHTTP(httptest.NewRecorder(), req)
+
+			interactions, _, err := store.GetInteractions(id, "secret")
+			require.NoError(t, err)
+			require.Len(t, interactions, tc.expectStored)
+			require.EqualValues(t, tc.expectStored, store.added.Load(), "interactions encoded for ids that are not stored")
+		})
+	}
+}
+
+// A request costs at most maxRequestLookups correlation id lookups for windows
+// inside longer tokens and as many for whole tokens, and a Host longer than a
+// host name can be is not scanned.
+func TestHTTPInteractionLookupsBounded(t *testing.T) {
+	const (
+		id     = "c6rj61aciaeutn2ae680"
+		nonce  = "cg5ugboyyyyyn"
+		domain = "example.com"
+	)
+	text := testIDShapedText(33*300 + 65536)
+	tokens := strings.Join(testIDShapedTokens(text[:33*300], 33), " ")
+	cases := []struct {
+		name           string
+		host           string
+		body           string
+		scanEverywhere bool
+		expectStored   int
+		expectCalls    int
+	}{
+		{name: "host longer than 253 bytes", host: id + nonce + "." + testIDShapedText(4096) + "." + domain, expectStored: 0, expectCalls: 0},
+		{name: "scan everywhere, id-shaped body", host: domain, body: id + nonce + "\n" + tokens + "\n" + text[33*300:], scanEverywhere: true, expectStored: 1, expectCalls: 2*maxRequestLookups + 1},
+		{name: "scan everywhere, one unregistered id repeated", host: domain, body: strings.Repeat("a", 4096), scanEverywhere: true, expectStored: 0, expectCalls: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &countingStorage{Storage: newTestStorage(t)}
+			registerTestKey(t, store, id)
+
+			h, err := NewHTTPServer(&Options{
+				Domains:                  []string{domain},
+				Storage:                  store,
+				ScanEverywhere:           tc.scanEverywhere,
+				OriginURL:                "*",
+				CorrelationIdLength:      20,
+				CorrelationIdNonceLength: 13,
+				Stats:                    &Metrics{},
+			})
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodPost, "http://"+domain+"/", strings.NewReader(tc.body))
+			req.Host = tc.host
+			h.nontlsserver.Handler.ServeHTTP(httptest.NewRecorder(), req)
+
+			interactions, _, err := store.GetInteractions(id, "secret")
+			require.NoError(t, err)
+			require.Len(t, interactions, tc.expectStored)
+			require.EqualValues(t, tc.expectCalls, store.calls(), "storage calls")
+		})
+	}
+}
+
+// With -scan-everywhere, a long hex or base64 value spends the lookups of
+// windows inside a token, not those of an id that is a token of its own.
+func TestHTTPInteractionStoredAfterHexBlob(t *testing.T) {
+	const (
+		id     = "c6rj61aciaeutn2ae680"
+		nonce  = "cg5ugboyyyyyn"
+		domain = "example.com"
+	)
+	blob := make([]byte, 32768)
+	_, err := mathrand.New(mathrand.NewSource(1)).Read(blob)
+	require.NoError(t, err)
+	cases := []struct {
+		name string
+		file string
+	}{
+		{name: "hex, 4,096 characters", file: hex.EncodeToString(blob[:2048])},
+		{name: "base64, 43,692 characters", file: base64.StdEncoding.EncodeToString(blob)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &countingStorage{Storage: newTestStorage(t)}
+			registerTestKey(t, store, id)
+
+			h, err := NewHTTPServer(&Options{
+				Domains:                  []string{domain},
+				Storage:                  store,
+				ScanEverywhere:           true,
+				OriginURL:                "*",
+				CorrelationIdLength:      20,
+				CorrelationIdNonceLength: 13,
+				Stats:                    &Metrics{},
+			})
+			require.NoError(t, err)
+
+			body := `{"file":"` + tc.file + `","callback":"http://` + id + nonce + "." + domain + `/"}`
+			req := httptest.NewRequest(http.MethodPost, "http://"+domain+"/api/save", strings.NewReader(body))
+			h.nontlsserver.Handler.ServeHTTP(httptest.NewRecorder(), req)
+
+			interactions, _, err := store.GetInteractions(id, "secret")
+			require.NoError(t, err)
+			require.Len(t, interactions, 1)
 		})
 	}
 }

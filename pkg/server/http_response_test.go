@@ -43,6 +43,9 @@ func (r *recordingStorage) AddInteractionWithId(id string, data []byte) error {
 func newLoggedHTTPServer(t *testing.T, opts *Options) (*HTTPServer, *recordingStorage) {
 	t.Helper()
 	store := &recordingStorage{Storage: newTestStorage(t)}
+	// Only ids of a registered correlation id are recorded; the tests use
+	// the unique id abc345 of "abc".
+	registerTestKey(t, store, "abc")
 	opts.Domains = []string{"example.com"}
 	opts.Storage = store
 	opts.OriginURL = "*"
