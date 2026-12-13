@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/projectdiscovery/gologger"
+	"github.com/projectdiscovery/interactsh/pkg/settings"
 	stringsutil "github.com/projectdiscovery/utils/strings"
 )
 
@@ -49,6 +50,18 @@ func (options *Options) isCorrelationIDPrefix(s string) bool {
 	return len(s) == options.CorrelationIdLength && inAlphabet(xidAlphabetTable, s)
 }
 
+// isValidCorrelationID checks a correlation id sent by a client. The alphabet
+// check is case-insensitive for callbacks, but callback handlers lowercase
+// DNS names before using them as storage keys, so an id with uppercase letters
+// could never be correlated. An unset length means the default.
+func (options *Options) isValidCorrelationID(s string) bool {
+	length := settings.CorrelationIdLengthDefault
+	if options != nil && options.CorrelationIdLength > 0 {
+		length = options.CorrelationIdLength
+	}
+	return len(s) == length && inAlphabet(xidAlphabetTable, s) && s == strings.ToLower(s)
+}
+
 func (options *Options) isCorrelationID(s string) bool {
 	if len(s) != options.GetIdLength() {
 		return false
@@ -73,8 +86,10 @@ func (options *Options) storeInteraction(interaction *Interaction, correlationID
 		return
 	}
 	gologger.Debug().Msgf("%s Interaction: \n%s\n", strings.ToUpper(interaction.Protocol), string(data))
-	if err := options.Storage.AddInteraction(correlationID, data); err != nil {
-		gologger.Warning().Msgf("Could not store %s interaction: %s\n", interaction.Protocol, err)
+	if options.Storage != nil {
+		if err := options.Storage.AddInteraction(correlationID, data); err != nil {
+			gologger.Warning().Msgf("Could not store %s interaction: %s\n", interaction.Protocol, err)
+		}
 	}
 }
 
@@ -87,8 +102,10 @@ func (options *Options) storeRootTLDInteraction(interaction *Interaction, id str
 		return
 	}
 	gologger.Debug().Msgf("Root TLD %s Interaction: \n%s\n", strings.ToUpper(interaction.Protocol), string(data))
-	if err := options.Storage.AddInteractionWithId(id, data); err != nil {
-		gologger.Warning().Msgf("Could not store root tld %s interaction: %s\n", interaction.Protocol, err)
+	if options.Storage != nil {
+		if err := options.Storage.AddInteractionWithId(id, data); err != nil {
+			gologger.Warning().Msgf("Could not store root tld %s interaction: %s\n", interaction.Protocol, err)
+		}
 	}
 }
 
