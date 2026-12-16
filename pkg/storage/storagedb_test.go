@@ -367,7 +367,7 @@ func TestSlidingEvictionStrategy(t *testing.T) {
 	require.True(t, ok)
 
 	// Still present after original TTL due to sliding window
-	time.Sleep(testTTL / 2 + smallDelay)
+	time.Sleep(testTTL/2 + smallDelay)
 	_, ok = mem.cache.GetIfPresent("test-sliding")
 	require.True(t, ok)
 
@@ -395,7 +395,7 @@ func TestFixedEvictionStrategy(t *testing.T) {
 	require.True(t, ok)
 
 	// Should be expired after full TTL despite access
-	time.Sleep(testTTL / 2 + 10 * time.Millisecond)
+	time.Sleep(testTTL/2 + 10*time.Millisecond)
 	_, ok = mem.cache.GetIfPresent("test-fixed")
 	require.False(t, ok)
 }
