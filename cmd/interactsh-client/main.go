@@ -56,6 +56,7 @@ func main() {
 		flagSet.StringVar(&cliOptions.Config, "config", defaultConfigLocation, "flag configuration file"),
 		flagSet.DynamicVar(&cliOptions.PdcpAuth, "auth", "true", "configure projectdiscovery cloud (pdcp) api key"),
 		flagSet.IntVarP(&cliOptions.NumberOfPayloads, "number", "n", 1, "number of interactsh payload to generate"),
+		flagSet.StringVar(&cliOptions.Note, "note", "", "note to attach to the generated payloads, shown with their interactions"),
 		flagSet.StringVarP(&cliOptions.Token, "token", "t", "", "authentication token to connect protected interactsh server"),
 		flagSet.IntVarP(&cliOptions.PollInterval, "poll-interval", "pi", 5, "poll interval in seconds to pull interaction data"),
 		flagSet.BoolVarP(&cliOptions.DisableHTTPFallback, "no-http-fallback", "nf", false, "disable http fallback registration"),
@@ -183,7 +184,7 @@ func main() {
 	// and precede the payload listing so every URL is shown together.
 	fileURLs := uploadFiles(client, cliOptions)
 
-	interactshURLs := generatePayloadURL(cliOptions.NumberOfPayloads, client)
+	interactshURLs := generatePayloadURL(cliOptions.NumberOfPayloads, cliOptions.Note, client)
 
 	gologger.Info().Msgf("Listing %d payload for OOB Testing\n", cliOptions.NumberOfPayloads)
 	for _, interactshURL := range interactshURLs {
@@ -248,6 +249,9 @@ func main() {
 
 		if !cliOptions.JSON {
 			builder := &bytes.Buffer{}
+			if interaction.Note != "" {
+				fmt.Fprintf(builder, "[%s] ", interaction.Note)
+			}
 
 			switch interaction.Protocol {
 			case "dns":
@@ -347,10 +351,13 @@ func warnIfServerLacksIPv6(c *client.Client) {
 	}
 }
 
-func generatePayloadURL(numberOfPayloads int, client *client.Client) []string {
+func generatePayloadURL(numberOfPayloads int, note string, client *client.Client) []string {
 	interactshURLs := make([]string, numberOfPayloads)
 	for i := 0; i < numberOfPayloads; i++ {
 		interactshURLs[i] = client.URL()
+		if note != "" {
+			client.SetNote(interactshURLs[i], note)
+		}
 	}
 	return interactshURLs
 }

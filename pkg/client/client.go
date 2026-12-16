@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -54,6 +55,8 @@ const (
 // Client is a client for communicating with interactsh server instance.
 type Client struct {
 	busy                     sync.RWMutex
+	notesMu                  sync.RWMutex
+	notes                    map[string]string
 	State                    atomic.Value
 	correlationID            string
 	secretKey                string
@@ -200,6 +203,7 @@ func New(options *Options) (*Client, error) {
 	}
 
 	if options.SessionInfo != nil {
+		client.notes = maps.Clone(options.SessionInfo.Notes)
 		privKey, err := x509.ParsePKCS1PrivateKey([]byte(options.SessionInfo.PrivateKey))
 		if err != nil {
 			return nil, errkit.Wrap(err, "failed to parse private key")
@@ -455,6 +459,7 @@ func (c *Client) StartPolling(duration time.Duration, callback InteractionCallba
 func (c *Client) getInteractions(callback InteractionCallback) error {
 	c.busy.RLock()
 	defer c.busy.RUnlock()
+	callback = c.withNotes(callback)
 
 	builder := &strings.Builder{}
 	builder.WriteString(c.serverURL.String())
@@ -729,6 +734,28 @@ func (c *Client) URL() string {
 	return URL
 }
 
+// SetNote attaches a note to a payload returned by URL. Interactions with that
+// payload carry it in Interaction.Note, and SaveSessionTo keeps it, because a
+// payload can be triggered days after it was generated.
+func (c *Client) SetNote(payload, note string) {
+	id, _, _ := strings.Cut(payload, ".")
+	c.notesMu.Lock()
+	defer c.notesMu.Unlock()
+	if c.notes == nil {
+		c.notes = make(map[string]string)
+	}
+	c.notes[id] = note
+}
+
+func (c *Client) withNotes(callback InteractionCallback) InteractionCallback {
+	return func(interaction *types.Interaction) {
+		c.notesMu.RLock()
+		interaction.Note = c.notes[interaction.UniqueID]
+		c.notesMu.RUnlock()
+		callback(interaction)
+	}
+}
+
 // decryptMessage decrypts an AES-256-RSA-OAEP encrypted message to string
 func (c *Client) decryptMessage(key string, secureMessage string) ([]byte, error) {
 	decodedKey, err := base64.StdEncoding.DecodeString(key)
@@ -781,6 +808,9 @@ func (c *Client) SaveSessionTo(filename string) error {
 		SecretKey:     c.secretKey,
 		PublicKey:     publicKeyData,
 	}
+	c.notesMu.RLock()
+	sessionInfo.Notes = maps.Clone(c.notes)
+	c.notesMu.RUnlock()
 	data, err := yaml.Marshal(sessionInfo)
 	if err != nil {
 		return err
