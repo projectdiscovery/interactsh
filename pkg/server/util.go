@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/projectdiscovery/gologger"
-	"github.com/projectdiscovery/interactsh/pkg/settings"
 	stringsutil "github.com/projectdiscovery/utils/strings"
 )
 
@@ -50,16 +49,11 @@ func (options *Options) isCorrelationIDPrefix(s string) bool {
 	return len(s) == options.CorrelationIdLength && inAlphabet(xidAlphabetTable, s)
 }
 
-// isValidCorrelationID checks a correlation id sent by a client. The alphabet
-// check is case-insensitive for callbacks, but callback handlers lowercase
-// DNS names before using them as storage keys, so an id with uppercase letters
-// could never be correlated. An unset length means the default.
+// isValidCorrelationID checks a correlation id sent by a client. Callback
+// handlers lowercase DNS names before using them as storage keys, so an id
+// with uppercase letters could never be correlated.
 func (options *Options) isValidCorrelationID(s string) bool {
-	length := settings.CorrelationIdLengthDefault
-	if options != nil && options.CorrelationIdLength > 0 {
-		length = options.CorrelationIdLength
-	}
-	return len(s) == length && inAlphabet(xidAlphabetTable, s) && s == strings.ToLower(s)
+	return options.isCorrelationIDPrefix(s) && s == strings.ToLower(s)
 }
 
 func (options *Options) isCorrelationID(s string) bool {

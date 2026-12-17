@@ -271,8 +271,9 @@ func TestRegisterHandler_CorrelationIDValidation(t *testing.T) {
 	stats := &Metrics{}
 	h := &HTTPServer{
 		options: &Options{
-			Storage: store,
-			Stats:   stats,
+			Storage:             store,
+			Stats:               stats,
+			CorrelationIdLength: 20,
 		},
 	}
 
