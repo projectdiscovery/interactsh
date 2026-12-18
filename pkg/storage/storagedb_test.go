@@ -367,7 +367,7 @@ func TestSlidingEvictionStrategy(t *testing.T) {
 	require.True(t, ok)
 
 	// Still present after original TTL due to sliding window
-	time.Sleep(testTTL / 2 + smallDelay)
+	time.Sleep(testTTL/2 + smallDelay)
 	_, ok = mem.cache.GetIfPresent("test-sliding")
 	require.True(t, ok)
 
@@ -395,7 +395,31 @@ func TestFixedEvictionStrategy(t *testing.T) {
 	require.True(t, ok)
 
 	// Should be expired after full TTL despite access
-	time.Sleep(testTTL / 2 + 10 * time.Millisecond)
+	time.Sleep(testTTL/2 + 10*time.Millisecond)
 	_, ok = mem.cache.GetIfPresent("test-fixed")
 	require.False(t, ok)
+}
+func TestEmptySecretRejectedForSharedBuckets(t *testing.T) {
+	mem, err := New(&Options{EvictionTTL: time.Hour})
+	require.Nil(t, err)
+	defer func() {
+		_ = mem.Close()
+	}()
+
+	sharedID := "shared-bucket"
+	require.NoError(t, mem.SetID(sharedID))
+
+	// GetInteractions with empty secret must fail
+	_, _, err = mem.GetInteractions(sharedID, "")
+	require.Error(t, err, "empty secret must not allow polling shared bucket")
+
+	// RemoveID with empty secret must fail
+	err = mem.RemoveID(sharedID, "")
+	require.Error(t, err, "empty secret must not allow deregistering shared bucket")
+
+	// UpdateUploads with empty secret must fail
+	err = mem.UpdateUploads(sharedID, "", func(f []UploadedFile) ([]UploadedFile, error) {
+		return f, nil
+	})
+	require.ErrorIs(t, err, ErrInvalidSecretKey, "empty secret must not allow uploads to shared bucket")
 }
