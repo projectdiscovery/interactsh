@@ -875,10 +875,11 @@ $ interactsh-server -domain hackwithautomation.com -wildcard
 [DNS] Listening on UDP 157.230.223.165:53
 ```
 
-In wildcard mode, each connected client independently receives all interactions for the shared domain. The server keeps a buffer of recent interactions so that multiple clients can poll without missing data. By default, the buffer holds up to **10,000** interactions per shared key. This can be adjusted via the `INTERACTSH_MAX_SHARED_INTERACTIONS` environment variable:
+In wildcard mode, each connected client independently receives all interactions for the shared domain. The server keeps a buffer of recent interactions so that multiple clients can poll without missing data. By default, the buffer holds up to **10,000** interactions and **32 MiB** per shared key; when it is full, the oldest interactions are dropped (with `-redis-url` the byte limit does not apply and the count limit is applied on poll). These limits can be adjusted via the `INTERACTSH_MAX_SHARED_INTERACTIONS` and `INTERACTSH_MAX_SHARED_BYTES` environment variables:
 
 ```console
 $ export INTERACTSH_MAX_SHARED_INTERACTIONS=50000
+$ export INTERACTSH_MAX_SHARED_BYTES=134217728
 $ interactsh-server -domain hackwithautomation.com -wildcard
 ```
 
