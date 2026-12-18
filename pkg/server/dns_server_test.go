@@ -38,7 +38,7 @@ func TestDNSServerCustomIPv6Record(t *testing.T) {
 
 	msg := new(dns.Msg)
 	msg.Question = []dns.Question{{Name: dns.Fqdn("ipv6.example.com"), Qtype: dns.TypeAAAA}}
-	dnsServer.handleACNAMEANY(dns.Fqdn("ipv6.example.com"), msg)
+	dnsServer.handleACNAMEANY(dns.Fqdn("ipv6.example.com"), dns.TypeAAAA, msg)
 
 	require.True(t, hasRecord(msg.Answer, dns.TypeAAAA, "2001:db8::dead"), "expected custom AAAA record")
 }
@@ -48,7 +48,7 @@ func TestDNSServerNoConfiguredIPs(t *testing.T) {
 	dnsServer := NewDNSServer("udp", opts)
 
 	msg := new(dns.Msg)
-	dnsServer.handleACNAMEANY(dns.Fqdn("empty.example.com"), msg)
+	dnsServer.handleACNAMEANY(dns.Fqdn("empty.example.com"), dns.TypeANY, msg)
 
 	require.Empty(t, msg.Answer, "expected no answers when no IPs configured")
 	require.Empty(t, msg.Extra, "expected no glue records when no IPs configured")
@@ -59,7 +59,7 @@ func TestDNSGlueRecordsIncludeBothFamilies(t *testing.T) {
 	dnsServer := NewDNSServer("udp", opts)
 
 	msg := new(dns.Msg)
-	dnsServer.handleACNAMEANY(dns.Fqdn("glue.example.com"), msg)
+	dnsServer.handleACNAMEANY(dns.Fqdn("glue.example.com"), dns.TypeANY, msg)
 
 	require.True(t, hasRecord(msg.Extra, dns.TypeA, "192.0.2.1"), "expected IPv4 glue")
 	require.True(t, hasRecord(msg.Extra, dns.TypeAAAA, "2001:db8::1"), "expected IPv6 glue")
@@ -70,7 +70,7 @@ func TestDNSServerDefaultIPv4Answer(t *testing.T) {
 	dnsServer := NewDNSServer("udp", opts)
 
 	msg := new(dns.Msg)
-	dnsServer.handleACNAMEANY(dns.Fqdn("test.example.com"), msg)
+	dnsServer.handleACNAMEANY(dns.Fqdn("test.example.com"), dns.TypeANY, msg)
 
 	require.Len(t, msg.Answer, 1)
 	require.True(t, hasRecord(msg.Answer, dns.TypeA, "192.0.2.50"))
@@ -83,10 +83,35 @@ func TestDNSServerCustomIPv4Record(t *testing.T) {
 
 	msg := new(dns.Msg)
 	msg.Question = []dns.Question{{Name: dns.Fqdn("app.example.com"), Qtype: dns.TypeA}}
-	dnsServer.handleACNAMEANY(dns.Fqdn("app.example.com"), msg)
+	dnsServer.handleACNAMEANY(dns.Fqdn("app.example.com"), dns.TypeA, msg)
 
 	require.True(t, hasRecord(msg.Answer, dns.TypeA, "198.51.100.5"), "expected custom IPv4 answer")
 	require.False(t, hasRecord(msg.Answer, dns.TypeA, "192.0.2.50"), "default address should be overridden")
+}
+
+func TestDNSServerCustomCNAMEAnswersEveryQueryType(t *testing.T) {
+	opts := newTestOptions([]string{"192.0.2.50"}, "127.0.0.1")
+	dnsServer := NewDNSServer("udp", opts)
+	dnsServer.customRecords.records["_validation"] = []CustomRecordConfig{{Type: "CNAME", Value: "_token.validation.example.net."}}
+	name := dns.Fqdn("_validation.example.com")
+
+	handlers := map[uint16]func(string, *dns.Msg){
+		dns.TypeA:     func(name string, msg *dns.Msg) { dnsServer.handleACNAMEANY(name, dns.TypeA, msg) },
+		dns.TypeAAAA:  func(name string, msg *dns.Msg) { dnsServer.handleACNAMEANY(name, dns.TypeAAAA, msg) },
+		dns.TypeCNAME: func(name string, msg *dns.Msg) { dnsServer.handleACNAMEANY(name, dns.TypeCNAME, msg) },
+		dns.TypeTXT:   dnsServer.handleTXT,
+		dns.TypeMX:    dnsServer.handleMX,
+	}
+	for qtype, handle := range handlers {
+		msg := new(dns.Msg)
+		msg.Question = []dns.Question{{Name: name, Qtype: qtype}}
+		handle(name, msg)
+
+		require.Len(t, msg.Answer, 1, dns.TypeToString[qtype])
+		cname, ok := msg.Answer[0].(*dns.CNAME)
+		require.True(t, ok, "expected a CNAME for a %s query", dns.TypeToString[qtype])
+		require.Equal(t, "_token.validation.example.net.", cname.Target)
+	}
 }
 
 func TestDNSServerHandleMX(t *testing.T) {
@@ -148,7 +173,7 @@ func TestDNSServerMultipleIPv4Addresses(t *testing.T) {
 	dnsServer := NewDNSServer("udp", opts)
 
 	msg := new(dns.Msg)
-	dnsServer.handleACNAMEANY(dns.Fqdn("multi.example.com"), msg)
+	dnsServer.handleACNAMEANY(dns.Fqdn("multi.example.com"), dns.TypeANY, msg)
 
 	require.Len(t, msg.Answer, 3)
 	require.True(t, hasRecord(msg.Answer, dns.TypeA, "192.0.2.1"))
@@ -345,6 +370,119 @@ func TestDNSServerNoDataForUnservedTypes(t *testing.T) {
 func queryACNAMEANY(dnsServer *DNSServer, name string, qtype uint16) *dns.Msg {
 	msg := new(dns.Msg)
 	msg.SetQuestion(dns.Fqdn(name), qtype)
-	dnsServer.handleACNAMEANY(dns.Fqdn(name), msg)
+	dnsServer.handleACNAMEANY(dns.Fqdn(name), qtype, msg)
 	return msg
+}
+
+func TestDNSServerRefusesOutOfZoneQueries(t *testing.T) {
+	opts := newTestOptions([]string{"192.0.2.1"}, "127.0.0.1")
+	dnsServer := NewDNSServer("udp", opts)
+
+	req := new(dns.Msg)
+	req.SetQuestion("anything.notours.org.", dns.TypeA)
+
+	rec := &testResponseWriter{}
+	dnsServer.ServeDNS(rec, req)
+
+	require.NotNil(t, rec.msg, "expected response message")
+	require.Equal(t, dns.RcodeRefused, rec.msg.Rcode, "out-of-zone queries must be refused")
+
+	for _, name := range []string{"fooexample.com.", "_acme-challenge.notours.org."} {
+		req = new(dns.Msg)
+		req.SetQuestion(name, dns.TypeA)
+		rec = &testResponseWriter{}
+		dnsServer.ServeDNS(rec, req)
+		require.NotNil(t, rec.msg)
+		require.Equal(t, dns.RcodeRefused, rec.msg.Rcode, name)
+	}
+
+	mixed := new(dns.Msg)
+	mixed.SetQuestion("a.example.com.", dns.TypeA)
+	mixed.Question = append(mixed.Question, dns.Question{Name: "fooexample.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET})
+	rec = &testResponseWriter{}
+	dnsServer.ServeDNS(rec, mixed)
+	require.Equal(t, dns.RcodeRefused, rec.msg.Rcode, "one out-of-zone question refuses the message")
+
+	require.True(t, dnsServer.isConfiguredDomain("example.com."))
+	require.True(t, dnsServer.isConfiguredDomain("a.example.com."))
+	require.False(t, dnsServer.isConfiguredDomain("fooexample.com."))
+}
+
+type testResponseWriter struct {
+	dns.ResponseWriter
+	msg *dns.Msg
+}
+
+func (w *testResponseWriter) WriteMsg(m *dns.Msg) error {
+	w.msg = m
+	return nil
+}
+
+func (w *testResponseWriter) RemoteAddr() net.Addr {
+	return &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 53535}
+}
+
+func TestDNSServerAAAAQueryIPv4OnlyReturnsNODATA(t *testing.T) {
+	opts := newTestOptions([]string{"192.0.2.10"}, "127.0.0.1")
+	dnsServer := NewDNSServer("udp", opts)
+
+	msg := new(dns.Msg)
+	msg.Question = []dns.Question{{Name: "sub.example.com.", Qtype: dns.TypeAAAA, Qclass: dns.ClassINET}}
+	rec := &testResponseWriter{}
+	dnsServer.ServeDNS(rec, msg)
+
+	require.Equal(t, dns.RcodeSuccess, rec.msg.Rcode)
+	require.Empty(t, rec.msg.Answer, "expected empty answer section for AAAA query when only IPv4 configured")
+	require.Len(t, rec.msg.Ns, 1, "expected SOA record in authority section")
+	soa, ok := rec.msg.Ns[0].(*dns.SOA)
+	require.True(t, ok, "expected SOA record type")
+	require.Equal(t, "example.com.", soa.Hdr.Name, "SOA record owner should be zone apex")
+}
+
+func TestDNSServerNSAuthorityOwnedByApex(t *testing.T) {
+	opts := newTestOptions([]string{"192.0.2.10"}, "127.0.0.1")
+	dnsServer := NewDNSServer("udp", opts)
+
+	msg := new(dns.Msg)
+	msg.Question = []dns.Question{{Name: "deep.sub.example.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET}}
+	rec := &testResponseWriter{}
+	dnsServer.ServeDNS(rec, msg)
+
+	require.Equal(t, dns.RcodeSuccess, rec.msg.Rcode)
+	require.Len(t, rec.msg.Answer, 1)
+	require.NotEmpty(t, rec.msg.Ns, "expected NS records in authority section")
+	for _, rr := range rec.msg.Ns {
+		ns, ok := rr.(*dns.NS)
+		require.True(t, ok, "expected NS record")
+		require.Equal(t, "example.com.", ns.Hdr.Name, "NS record must be owned by zone apex, not queried name")
+	}
+}
+
+func TestDNSServerDualStackFiltersQuestionType(t *testing.T) {
+	opts := newTestOptions([]string{"192.0.2.10", "2001:db8::1"}, "127.0.0.1")
+	dnsServer := NewDNSServer("udp", opts)
+
+	// A query should return only A
+	msgA := new(dns.Msg)
+	msgA.Question = []dns.Question{{Name: "sub.example.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET}}
+	recA := &testResponseWriter{}
+	dnsServer.ServeDNS(recA, msgA)
+	require.True(t, hasRecord(recA.msg.Answer, dns.TypeA, "192.0.2.10"))
+	require.False(t, hasRecord(recA.msg.Answer, dns.TypeAAAA, "2001:db8::1"))
+
+	// AAAA query should return only AAAA
+	msgAAAA := new(dns.Msg)
+	msgAAAA.Question = []dns.Question{{Name: "sub.example.com.", Qtype: dns.TypeAAAA, Qclass: dns.ClassINET}}
+	recAAAA := &testResponseWriter{}
+	dnsServer.ServeDNS(recAAAA, msgAAAA)
+	require.False(t, hasRecord(recAAAA.msg.Answer, dns.TypeA, "192.0.2.10"))
+	require.True(t, hasRecord(recAAAA.msg.Answer, dns.TypeAAAA, "2001:db8::1"))
+
+	// ANY query should return both A and AAAA
+	msgANY := new(dns.Msg)
+	msgANY.Question = []dns.Question{{Name: "sub.example.com.", Qtype: dns.TypeANY, Qclass: dns.ClassINET}}
+	recANY := &testResponseWriter{}
+	dnsServer.ServeDNS(recANY, msgANY)
+	require.True(t, hasRecord(recANY.msg.Answer, dns.TypeA, "192.0.2.10"))
+	require.True(t, hasRecord(recANY.msg.Answer, dns.TypeAAAA, "2001:db8::1"))
 }

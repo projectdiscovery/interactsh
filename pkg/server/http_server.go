@@ -366,14 +366,12 @@ func (h *HTTPServer) defaultHandler(w http.ResponseWriter, req *http.Request) {
 				}
 			}
 			if delay := values.Get("delay"); delay != "" {
-				if parsed, err := strconv.Atoi(delay); err == nil {
-					time.Sleep(dynamicDelay(parsed))
+				if parsed, err := strconv.Atoi(delay); err == nil && !waitDelay(req, dynamicDelay(parsed)) {
+					return
 				}
 			}
 			if status := values.Get("status"); status != "" {
-				if parsed, err := strconv.Atoi(status); err == nil {
-					w.WriteHeader(parsed)
-				}
+				writeStatusParam(w, status)
 			}
 		}
 		h.staticHandler.ServeHTTP(w, req)
@@ -442,6 +440,23 @@ func dynamicDelay(seconds int) time.Duration {
 	return time.Duration(seconds) * time.Second
 }
 
+// waitDelay waits for the given delay. It returns false when the client went
+// away first, so the handler does not stay busy (and keep the connection) for
+// the whole delay of a request nobody is waiting on.
+func waitDelay(req *http.Request, delay time.Duration) bool {
+	if delay <= 0 {
+		return true
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-req.Context().Done():
+		return false
+	}
+}
+
 // writeResponseFromDynamicRequest writes a response to http.ResponseWriter
 // based on dynamic data from HTTP URL Query parameters.
 //
@@ -451,6 +466,15 @@ func dynamicDelay(seconds int) time.Duration {
 //	header (response header)
 //	status (response status code)
 //	delay (response time)
+// writeStatusParam writes the status code requested with the status query
+// parameter. Values that are not valid HTTP status codes are ignored, because
+// net/http panics on WriteHeader codes outside 100-999.
+func writeStatusParam(w http.ResponseWriter, status string) {
+	if parsed, err := strconv.Atoi(status); err == nil && parsed >= 100 && parsed <= 999 {
+		w.WriteHeader(parsed)
+	}
+}
+
 func writeResponseFromDynamicRequest(w http.ResponseWriter, req *http.Request) {
 	values := req.URL.Query()
 
@@ -463,11 +487,12 @@ func writeResponseFromDynamicRequest(w http.ResponseWriter, req *http.Request) {
 	}
 	if delay := values.Get("delay"); delay != "" {
 		parsed, _ := strconv.Atoi(delay)
-		time.Sleep(dynamicDelay(parsed))
+		if !waitDelay(req, dynamicDelay(parsed)) {
+			return
+		}
 	}
 	if status := values.Get("status"); status != "" {
-		parsed, _ := strconv.Atoi(status)
-		w.WriteHeader(parsed)
+		writeStatusParam(w, status)
 	}
 	// The path body goes first, but only after the status and headers, because
 	// the first write commits an implicit 200 and the headers set so far.
@@ -495,10 +520,12 @@ func (h *HTTPServer) registerHandler(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// Callback handlers lowercase DNS identifiers before using them as storage keys.
-	// Reject registrations that those handlers could never correlate.
-	if !h.options.isCorrelationIDPrefix(r.CorrelationID) || r.CorrelationID != strings.ToLower(r.CorrelationID) {
+	if !h.options.isValidCorrelationID(r.CorrelationID) {
 		jsonError(w, fmt.Sprintf("correlation-id must be %d lowercase characters from %q", h.options.CorrelationIdLength, xidAlphabet), http.StatusBadRequest)
+		return
+	}
+	if r.SecretKey == "" {
+		jsonError(w, "no secret specified for register", http.StatusBadRequest)
 		return
 	}
 
@@ -531,6 +558,17 @@ func (h *HTTPServer) deregisterHandler(w http.ResponseWriter, req *http.Request)
 	if err := json.NewDecoder(req.Body).Decode(r); err != nil {
 		gologger.Warning().Msgf("Could not decode json body: %s\n", err)
 		jsonError(w, fmt.Sprintf("could not decode json body: %s", err), http.StatusBadRequest)
+		return
+	}
+
+	if !h.options.isValidCorrelationID(r.CorrelationID) {
+		gologger.Warning().Msgf("Could not deregister invalid correlation ID %s\n", r.CorrelationID)
+		jsonError(w, fmt.Sprintf("invalid correlation-id: %s", r.CorrelationID), http.StatusBadRequest)
+		return
+	}
+	if r.SecretKey == "" {
+		gologger.Warning().Msgf("Could not deregister without secret key for %s\n", r.CorrelationID)
+		jsonError(w, "no secret specified for deregister", http.StatusBadRequest)
 		return
 	}
 
@@ -599,6 +637,11 @@ func (h *HTTPServer) pollHandler(w http.ResponseWriter, req *http.Request) {
 	}
 	response := &PollResponse{Data: data, AESKey: aesKey, TLDData: tlddata, Extra: extradata}
 
+	// Same pair jsonBody sets for every other JSON response. Without it net/http
+	// sniffs the body as text/plain, and a client that keys off the header (or a
+	// proxy that rewrites it) treats an interaction list as opaque text.
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if err := json.NewEncoder(w).Encode(response); err != nil {
 		gologger.Warning().Msgf("Could not encode interactions for %s: %s\n", ID, err)
 		jsonError(w, fmt.Sprintf("could not encode interactions: %s", err), http.StatusBadRequest)
