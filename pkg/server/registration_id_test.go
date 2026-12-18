@@ -188,3 +188,15 @@ func TestDeregisterBoundsBodySize(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
 	require.Contains(t, response["error"], "too large")
 }
+
+func TestRegisterUsesTheCallbackLength(t *testing.T) {
+	// Callback handlers slice ids by CorrelationIdLength with no default, so
+	// registration must not fall back to another length when it is unset.
+	h, err := NewHTTPServer(&Options{Domains: []string{"example.com"}, Storage: newTestStorage(t), Stats: &Metrics{}})
+	require.NoError(t, err)
+	body, err := json.Marshal(RegisterRequest{PublicKey: testPublicKey(t), SecretKey: "test-secret", CorrelationID: strings.Repeat("a", 20)})
+	require.NoError(t, err)
+	w := httptest.NewRecorder()
+	h.nontlsserver.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/register", bytes.NewReader(body)))
+	require.Equal(t, http.StatusBadRequest, w.Code)
+}
