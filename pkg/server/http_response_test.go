@@ -3,12 +3,16 @@ package server
 import (
 	"encoding/json"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/projectdiscovery/interactsh/pkg/storage"
 	"github.com/stretchr/testify/require"
@@ -182,4 +186,53 @@ func TestWriteResponseFromDynamicRequestB64PathAndBodyKeepOrder(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "hi there!", string(body))
 	require.Equal(t, http.StatusTeapot, w.Result().StatusCode)
+}
+
+func TestDynamicDelayFitsInWriteTimeout(t *testing.T) {
+	for _, seconds := range []int{math.MaxInt, math.MaxInt64 / int(time.Second), 100000, int(httpWriteTimeout / time.Second)} {
+		require.LessOrEqual(t, dynamicDelay(seconds), maxDynamicDelay, "delay=%d", seconds)
+	}
+	require.LessOrEqual(t, maxDynamicDelay, httpWriteTimeout/2)
+	require.Equal(t, 2*time.Second, dynamicDelay(2))
+	require.Zero(t, dynamicDelay(-5))
+}
+
+func TestWriteResponseFromDynamicRequestSmallDelayIsHonored(t *testing.T) {
+	// The cap is covered by TestDynamicDelayFitsInWriteTimeout and
+	// TestDynamicDelayIsCappedOnBothHandlerPaths.
+	req := httptest.NewRequest(http.MethodGet, "/?delay=1&body=ok", nil)
+	rec := httptest.NewRecorder()
+	start := time.Now()
+	writeResponseFromDynamicRequest(rec, req)
+	require.GreaterOrEqual(t, time.Since(start), time.Second)
+	require.Equal(t, "ok", rec.Body.String())
+}
+
+// A huge delay is capped on both handler paths that honour it, so a request
+// cannot hold a connection slot past the write timeout.
+func TestDynamicDelayIsCappedOnBothHandlerPaths(t *testing.T) {
+	old := maxDynamicDelay
+	maxDynamicDelay = 50 * time.Millisecond
+	t.Cleanup(func() { maxDynamicDelay = old })
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "f.txt"), []byte("hi"), 0o644))
+	h, _ := newLoggedHTTPServer(t, &Options{DynamicResp: true, HTTPDirectory: dir})
+	for path, body := range map[string]string{
+		"/x?delay=999999999&body=ok": "ok",
+		"/s/f.txt?delay=999999999":   "hi",
+	} {
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			rec := httptest.NewRecorder()
+			h.nontlsserver.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://example.com"+path, nil))
+			done <- rec
+		}()
+		select {
+		case rec := <-done:
+			require.Equal(t, http.StatusOK, rec.Code, path)
+			require.Equal(t, body, rec.Body.String(), path)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: delay not capped", path)
+		}
+	}
 }
