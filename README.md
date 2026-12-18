@@ -389,6 +389,7 @@ CONFIG:
    -csh, -server-header string          custom value of Server header in response
    -dv, -disable-version                disable publishing interactsh version in response header
    -mbs, -max-body-size value           maximum size of an http request body or smtp message kept in an interaction (the rest is dropped) (default 1mb)
+   -mss, -max-session-size value        maximum size of interactions buffered for a correlation id between polls (not applied with -redis-url) (default 32mb)
 
 UPDATE:
    -up, -update                 update interactsh-server to latest version
