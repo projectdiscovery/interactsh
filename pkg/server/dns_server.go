@@ -145,7 +145,9 @@ func (c *writeDeadlineConn) Write(b []byte) (int, error) {
 
 // ServeDNS is the default handler for DNS queries.
 func (h *DNSServer) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
-	atomic.AddUint64(&h.options.Stats.Dns, 1)
+	if h.options.Stats != nil {
+		atomic.AddUint64(&h.options.Stats.Dns, 1)
+	}
 
 	m := new(dns.Msg)
 	m.SetReply(r)
@@ -156,6 +158,20 @@ func (h *DNSServer) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 
+	// Refuse the whole message when any name is outside the configured zones.
+	// An ACME prefix does not bypass this: challenges for this server are in zone.
+	if len(h.options.Domains) > 0 {
+		for _, question := range r.Question {
+			if !h.isConfiguredDomain(question.Name) {
+				m.Rcode = dns.RcodeRefused
+				if err := w.WriteMsg(m); err != nil {
+					gologger.Warning().Msgf("Could not write DNS response: \n%s\n %s\n", m.String(), err)
+				}
+				return
+			}
+		}
+	}
+
 	isDNSChallenge := false
 	for _, question := range r.Question {
 		domain := question.Name
@@ -163,29 +179,28 @@ func (h *DNSServer) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		// Handle DNS server cases for ACME server
 		if strings.HasPrefix(strings.ToLower(domain), acme.DNSChallengeString) {
 			isDNSChallenge = true
-
 			gologger.Debug().Msgf("Got acme dns request: \n%s\n", r.String())
 
 			switch question.Qtype {
 			case dns.TypeSOA:
 				h.handleSOA(domain, m)
 			case dns.TypeTXT:
-				err := h.handleACMETXTChallenge(domain, m)
-				if err != nil {
-					fmt.Printf("handleACMETXTChallenge for zone %s err: %+v\n", domain, err)
-					return
+				// No stored challenge is an empty answer, not a reason to drop the
+				// reply: returning here left the resolver waiting for a timeout.
+				if err := h.handleACMETXTChallenge(domain, m); err != nil {
+					gologger.Debug().Msgf("handleACMETXTChallenge for zone %s: %s\n", domain, err)
 				}
 			case dns.TypeNS:
 				h.handleNS(domain, m)
 			case dns.TypeA, dns.TypeAAAA:
-				h.handleACNAMEANY(domain, m)
+				h.handleACNAMEANY(domain, question.Qtype, m)
 			}
 
 			gologger.Debug().Msgf("Got acme dns response: \n%s\n", m.String())
 		} else {
 			switch question.Qtype {
 			case dns.TypeA, dns.TypeAAAA, dns.TypeCNAME, dns.TypeANY:
-				h.handleACNAMEANY(domain, m)
+				h.handleACNAMEANY(domain, question.Qtype, m)
 			case dns.TypeMX:
 				h.handleMX(domain, m)
 			case dns.TypeNS:
@@ -209,6 +224,23 @@ func (h *DNSServer) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	}
 }
 
+// isConfiguredDomain reports whether domain is exactly a configured domain or one of its subdomains.
+func (h *DNSServer) isConfiguredDomain(domain string) bool {
+	return h.matchingDomain(domain) != ""
+}
+
+// matchingDomain returns the configured domain that contains domain, using a label boundary.
+func (h *DNSServer) matchingDomain(domain string) string {
+	domain = dns.Fqdn(domain)
+	for _, configuredDomain := range h.options.Domains {
+		configuredDotDomain := dns.Fqdn(configuredDomain)
+		if strings.EqualFold(domain, configuredDotDomain) || stringsutil.HasSuffixI(domain, "."+configuredDotDomain) {
+			return configuredDomain
+		}
+	}
+	return ""
+}
+
 // handleACMETXTChallenge handles solving of ACME TXT challenge with the given provider
 func (h *DNSServer) handleACMETXTChallenge(zone string, m *dns.Msg) error {
 	records, err := h.options.ACMEStore.GetRecords(context.Background(), strings.ToLower(zone))
@@ -227,13 +259,7 @@ func (h *DNSServer) handleACMETXTChallenge(zone string, m *dns.Msg) error {
 }
 
 // handleACNAMEANY handles A, CNAME or ANY queries for DNS server
-func (h *DNSServer) handleACNAMEANY(zone string, m *dns.Msg) {
-	// Determine the query type from the question
-	var qtype = dns.TypeA
-	if len(m.Question) > 0 {
-		qtype = m.Question[0].Qtype
-	}
-
+func (h *DNSServer) handleACNAMEANY(zone string, qtype uint16, m *dns.Msg) {
 	// Check for custom records
 	customRecords := h.customRecords.checkCustomResponse(zone, qtype)
 	if len(customRecords) > 0 {
@@ -372,14 +398,7 @@ func (h *DNSServer) handleInteraction(domain string, w dns.ResponseWriter, r *dn
 
 	gologger.Debug().Msgf("New DNS request: %s\n", requestMsg)
 
-	var foundDomain string
-	for _, configuredDomain := range h.options.Domains {
-		configuredDotDomain := dns.Fqdn(configuredDomain)
-		if stringsutil.HasSuffixI(domain, configuredDotDomain) {
-			foundDomain = configuredDomain
-			break
-		}
-	}
+	foundDomain := h.matchingDomain(domain)
 
 	host, _, _ := net.SplitHostPort(w.RemoteAddr().String())
 
@@ -662,6 +681,16 @@ func (c *customDNSRecords) checkCustomResponse(zone string, recordType uint16) [
 		}
 	}
 
+	// A name with a CNAME has no other data (RFC 1034 3.6.2), so its CNAME answers every query type
+	// and resolvers follow it. ACM's DNS validation, for one, looks up TXT through its CNAME.
+	if len(filtered) == 0 {
+		for _, config := range configs {
+			if config.Type == "CNAME" {
+				filtered = append(filtered, config)
+			}
+		}
+	}
+
 	return filtered
 }
 
@@ -677,7 +706,7 @@ func (h *DNSServer) addCustomRecordToMessage(record CustomRecordConfig, zone str
 	switch record.Type {
 	case "A":
 		ip := net.ParseIP(record.Value)
-		if ip == nil {
+		if ip == nil || ip.To4() == nil {
 			return fmt.Errorf("invalid IPv4 address for A record: %s", record.Value)
 		}
 		m.Answer = append(m.Answer, &dns.A{
@@ -711,7 +740,7 @@ func (h *DNSServer) addCustomRecordToMessage(record CustomRecordConfig, zone str
 	case "TXT":
 		m.Answer = append(m.Answer, &dns.TXT{
 			Hdr: dns.RR_Header{Name: zone, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: ttl},
-			Txt: []string{record.Value},
+			Txt: splitTXT(record.Value),
 		})
 	case "NS":
 		m.Answer = append(m.Answer, &dns.NS{
@@ -724,3 +753,38 @@ func (h *DNSServer) addCustomRecordToMessage(record CustomRecordConfig, zone str
 
 	return nil
 }
+
+// splitTXT splits a TXT value into character-strings that each decode to at
+// most 255 wire bytes, the most one string can carry. A longer single string
+// cannot be packed, which made the whole reply fail to send. Chunk boundaries
+// never break an escape sequence: the packer decodes escapes per string and
+// drops a trailing backslash, so splitting one across strings would corrupt
+// the wire value.
+func splitTXT(value string) []string {
+	const maxChunk = 255
+	var chunks []string
+	start, decoded := 0, 0
+	for i := 0; i < len(value); {
+		raw, dec := 1, 1
+		if value[i] == '\\' {
+			rest := value[i+1:]
+			switch {
+			case len(rest) >= 3 && isDigit(rest[0]) && isDigit(rest[1]) && isDigit(rest[2]):
+				raw = 4 // \DDD, one wire byte
+			case len(rest) >= 1:
+				raw = 2 // \X, one wire byte
+			default:
+				raw, dec = 1, 0 // trailing lone backslash, the packer drops it
+			}
+		}
+		if decoded+dec > maxChunk {
+			chunks = append(chunks, value[start:i])
+			start, decoded = i, 0
+		}
+		decoded += dec
+		i += raw
+	}
+	return append(chunks, value[start:])
+}
+
+func isDigit(b byte) bool { return b >= '0' && b <= '9' }
