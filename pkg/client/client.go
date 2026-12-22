@@ -199,9 +199,14 @@ func New(options *Options) (*Client, error) {
 		if !stringsutil.HasPrefixAnyI(interactshServerURL, "https://") {
 			interactshServerURL = fmt.Sprintf("https://%s", interactshServerURL)
 		}
-		if _, err := httpclient.HTTPClient.Get(interactshServerURL); err != nil {
+		resp, err := httpclient.HTTPClient.Get(interactshServerURL)
+		if err != nil {
 			return nil, errkit.Wrap(err, "certificate verification failed")
 		}
+		// only the handshake matters: drain and close the body so the
+		// connection goes back to the pool instead of staying open
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+		_ = resp.Body.Close()
 	}
 
 	var correlationID, secretKey, token string
