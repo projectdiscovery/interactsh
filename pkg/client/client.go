@@ -215,8 +215,9 @@ func New(options *Options) (*Client, error) {
 			return nil, errkit.Wrap(err, "certificate verification failed")
 		}
 		// only the handshake matters: drain and close the body so the
-		// connection goes back to the pool instead of staying open, but
-		// give up on a body that stalls rather than block New
+		// connection goes back to the pool instead of staying open. A body
+		// over 64 KiB, or one that stalls, is cut off and its connection
+		// closed rather than reused, so New never blocks on it
 		stopDrain := time.AfterFunc(verifyDrainTimeout, cancelVerify)
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 		stopDrain.Stop()
