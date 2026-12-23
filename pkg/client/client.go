@@ -135,6 +135,10 @@ func verifyTLS(t *http.Transport) (*http.Transport, error) {
 }
 
 // New creates a new client instance based on provided options
+// verifyDrainTimeout bounds how long New reads the body of the TLS
+// verification response before it gives up on reusing that connection
+var verifyDrainTimeout = 5 * time.Second
+
 func New(options *Options) (*Client, error) {
 	// if correlation id lengths and nonce are not specified fallback to default:
 	if options.CorrelationIdLength == 0 {
@@ -199,14 +203,25 @@ func New(options *Options) (*Client, error) {
 		if !stringsutil.HasPrefixAnyI(interactshServerURL, "https://") {
 			interactshServerURL = fmt.Sprintf("https://%s", interactshServerURL)
 		}
-		resp, err := httpclient.HTTPClient.Get(interactshServerURL)
+		verifyCtx, cancelVerify := context.WithCancel(context.Background())
+		verifyReq, err := http.NewRequestWithContext(verifyCtx, http.MethodGet, interactshServerURL, nil)
 		if err != nil {
+			cancelVerify()
+			return nil, errkit.Wrap(err, "certificate verification failed")
+		}
+		resp, err := httpclient.HTTPClient.Do(verifyReq)
+		if err != nil {
+			cancelVerify()
 			return nil, errkit.Wrap(err, "certificate verification failed")
 		}
 		// only the handshake matters: drain and close the body so the
-		// connection goes back to the pool instead of staying open
+		// connection goes back to the pool instead of staying open, but
+		// give up on a body that stalls rather than block New
+		stopDrain := time.AfterFunc(verifyDrainTimeout, cancelVerify)
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+		stopDrain.Stop()
 		_ = resp.Body.Close()
+		cancelVerify()
 	}
 
 	var correlationID, secretKey, token string
