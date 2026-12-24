@@ -134,11 +134,11 @@ func verifyTLS(t *http.Transport) (*http.Transport, error) {
 	return verifying, nil
 }
 
-// New creates a new client instance based on provided options
 // verifyDrainTimeout bounds how long New reads the body of the TLS
 // verification response before it gives up on reusing that connection
 var verifyDrainTimeout = 5 * time.Second
 
+// New creates a new client instance based on provided options
 func New(options *Options) (*Client, error) {
 	// if correlation id lengths and nonce are not specified fallback to default:
 	if options.CorrelationIdLength == 0 {
