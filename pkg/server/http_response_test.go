@@ -112,10 +112,10 @@ func TestSMTPRootTLDIgnoresLookalikeRecipients(t *testing.T) {
 	srv, err := NewSMTPServer(opts)
 	require.NoError(t, err)
 
-	srv.storeSMTPRecipients(&net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 25}, "a@b.c", "raw", []string{"x@yyyexample.com", "no-at-sign-example.com"})
+	srv.storeSMTPRecipients(&net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 25}, "a@b.c", "raw", "", []string{"x@yyyexample.com", "no-at-sign-example.com"})
 	require.Empty(t, store.items)
 
-	srv.storeSMTPRecipients(&net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 25}, "a@b.c", "raw", []string{"x@mail.example.com"})
+	srv.storeSMTPRecipients(&net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 25}, "a@b.c", "raw", "", []string{"x@mail.example.com"})
 	require.Len(t, store.items, 1)
 }
 
