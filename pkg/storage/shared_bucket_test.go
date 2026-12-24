@@ -110,6 +110,16 @@ func TestSharedBucketIsBoundedBetweenPolls(t *testing.T) {
 				require.Equal(t, sharedTestRecords(15, 25, 100), data)
 			})
 
+			t.Run("interaction larger than byte limit is kept and keeps the newest", func(t *testing.T) {
+				store := newStore(t, 0, 100)
+				add(t, store, sharedTestRecords(0, 1, 8))
+				add(t, store, sharedTestRecords(1, 2, 120))
+
+				data, err := store.GetInteractionsWithIdForConsumer("oast.test", "a")
+				require.NoError(t, err)
+				require.Equal(t, sharedTestRecords(1, 2, 120), data)
+			})
+
 			t.Run("consumers keep their place when old records are dropped", func(t *testing.T) {
 				store := newStore(t, 10, 0)
 				add(t, store, sharedTestRecords(0, 5, 8))

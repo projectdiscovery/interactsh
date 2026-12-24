@@ -504,11 +504,13 @@ func (s *StorageDB) evictStaleConsumers(value *CorrelationData, id string) {
 
 // enforceMaxBuffer drops the oldest interactions of a shared bucket until it
 // holds at most MaxSharedInteractions interactions and MaxSharedBytes bytes.
+// The newest interaction is kept even if it alone exceeds MaxSharedBytes, so
+// storing it never empties the bucket.
 func (s *StorageDB) enforceMaxBuffer(value *CorrelationData, id string) {
 	dataLen := s.dataLen(value)
 	size := value.sharedSize
 	trimCount := 0
-	for ; trimCount < dataLen && (dataLen-trimCount > s.Options.MaxSharedInteractions || size > s.Options.MaxSharedBytes); trimCount++ {
+	for ; trimCount+1 < dataLen && (dataLen-trimCount > s.Options.MaxSharedInteractions || size > s.Options.MaxSharedBytes); trimCount++ {
 		size -= s.recordSize(value, trimCount)
 	}
 	if trimCount > 0 {
