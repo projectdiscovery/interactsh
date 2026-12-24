@@ -422,6 +422,9 @@ func uploadFiles(c *client.Client, cliOptions *options.CLIClientOptions) []strin
 	// lookup and the output is consistent. Any nonce works, since the server
 	// only reads the correlation id prefix.
 	host := c.URL()
+	if cliOptions.Note != "" {
+		c.SetNote(host, cliOptions.Note)
+	}
 	withFTP := false
 	if caps := c.Capabilities(); caps != nil {
 		withFTP = caps.FTP
