@@ -68,6 +68,7 @@ type Client struct {
 	quitChan                 chan struct{}
 	quitKeepAliveChan        chan struct{}
 	quitKeepAliveOnce        sync.Once
+	keepAlive                sync.WaitGroup
 	disableHTTPFallback      bool
 	token                    string
 	correlationIdLength      int
@@ -313,7 +314,9 @@ func New(options *Options) (*Client, error) {
 	client.quitKeepAliveChan = make(chan struct{})
 	if options.KeepAliveInterval > 0 {
 		ticker := time.NewTicker(options.KeepAliveInterval)
+		client.keepAlive.Add(1)
 		go func() {
+			defer client.keepAlive.Done()
 			for {
 				// exit if the client is closed
 				if client.State.Load() == Closed {
@@ -675,6 +678,9 @@ func (c *Client) Close() error {
 
 	// a failed deregister can be retried, so the channel is closed only once
 	c.quitKeepAliveOnce.Do(func() { close(c.quitKeepAliveChan) })
+	// a renewal that reaches the server after the deregister request would
+	// register the session again
+	c.keepAlive.Wait()
 
 	register := types.DeregisterRequest{
 		CorrelationID: c.correlationID,
