@@ -73,9 +73,13 @@ func TestSMTPTranscriptSkipsMessageBodies(t *testing.T) {
 			c.record([]byte{s[i]})
 		}
 	}
-	send("EHLO a\r\nDATA\r\n")
+	send("EHLO a\r\n")
+	c.replied([]byte("250 Hello a\r\n"))
+	send("DATA\r\n")
 	c.replied([]byte("554 5.5.1 No recipients\r\n"))
 	send("MAIL FROM:<a@a>\r\nRCPT TO:<b@b>\r\nDATA\r\n")
+	c.replied([]byte("250 ok\r\n"))
+	c.replied([]byte("250 ok\r\n"))
 	c.replied([]byte("354 Go ahead\r\n"))
 	send("Subject: x\r\n\r\nRCPT TO:<not@a.command>\r\n.\r\n")
 	send("MAIL FROM:<c@c>\r\nRCPT TO:<d@d>\r\nBDAT 13 LAST\r\nRCPT TO:<x>\r\nRSET\r\n")
@@ -127,4 +131,96 @@ func selfSignedTLSConfig(t *testing.T) *tls.Config {
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	require.NoError(t, err)
 	return &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+}
+
+// A pipelining client (Postfix by default) sends MAIL, RCPT and DATA at once,
+// so the replies to MAIL and RCPT come after DATA was read.
+func TestSMTPTranscriptSkipsBodyAfterPipelinedData(t *testing.T) {
+	c := &transcriptConn{}
+	c.replied([]byte("220 example.com ESMTP Service Ready\r\n"))
+	c.record([]byte("EHLO a\r\n"))
+	c.replied([]byte("250-Hello a\r\n"))
+	c.replied([]byte("250 PIPELINING\r\n"))
+	c.record([]byte("MAIL FROM:<a@a>\r\nRCPT TO:<b@b>\r\nDATA\r\n"))
+	c.replied([]byte("250 2.0.0 Roger, accepting mail from <a@a>\r\n"))
+	c.replied([]byte("250 2.0.0 I'll make sure <b@b> gets this\r\n"))
+	c.replied([]byte("354 Go ahead. End your data with <CR><LF>.<CR><LF>\r\n"))
+	c.record([]byte("Subject: secret\r\n\r\nBDAT 9999\r\n.\r\n"))
+	c.replied([]byte("250 2.0.0 OK: queued\r\n"))
+	c.record([]byte("QUIT\r\n"))
+	require.Equal(t, "EHLO a\r\nMAIL FROM:<a@a>\r\nRCPT TO:<b@b>\r\nDATA\r\n.\r\nQUIT\r\n", c.transcript())
+}
+
+// A mail server sends queued messages for different recipients over one
+// connection; each interaction gets only the commands of its own message.
+func TestSMTPTranscriptIsPerMessage(t *testing.T) {
+	store := &recordingStorage{Storage: newTestStorage(t)}
+	srv, err := NewSMTPServer(&Options{
+		Domains: []string{"example.com"}, Storage: store,
+		CorrelationIdLength: 2, CorrelationIdNonceLength: 1, Stats: &Metrics{},
+	})
+	require.NoError(t, err)
+	c := &transcriptConn{}
+	s := &interactshSession{srv: srv, remote: &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 25}, transcript: c}
+	send := func(from, to string) {
+		c.record([]byte("MAIL FROM:<" + from + ">\r\n"))
+		c.replied([]byte("250 ok\r\n"))
+		c.record([]byte("RCPT TO:<" + to + ">\r\n"))
+		c.replied([]byte("250 ok\r\n"))
+		c.record([]byte("DATA\r\n"))
+		c.replied([]byte("354 go ahead\r\n"))
+		c.record([]byte("body\r\n.\r\n"))
+		require.NoError(t, s.Mail(from, nil))
+		require.NoError(t, s.Rcpt(to, nil))
+		require.NoError(t, s.Data(strings.NewReader("body\r\n")))
+		c.replied([]byte("250 ok\r\n"))
+		s.Reset()
+	}
+	c.record([]byte("EHLO relay.test\r\n"))
+	c.replied([]byte("250 hello\r\n"))
+	c.record([]byte("AUTH PLAIN AHVzZXIAcGFzcw==\r\n"))
+	c.replied([]byte("235 ok\r\n"))
+	send("a@a.com", "first@aby.example.com")
+	send("b@b.com", "second@cdz.example.com")
+
+	require.Contains(t, transcriptOf(t, store, "aby"), "AUTH PLAIN AHVzZXIAcGFzcw==\r\nMAIL FROM:<a@a.com>\r\nRCPT TO:<first@aby.example.com>")
+	require.Equal(t, "MAIL FROM:<b@b.com>\r\nRCPT TO:<second@cdz.example.com>\r\nDATA\r\n.\r\n", transcriptOf(t, store, "cdz"))
+}
+
+// Over a real connection: a pipelined batch, then a second message for another
+// recipient on the same connection.
+func TestSMTPTranscriptPipelinedMessagesOnOneConnection(t *testing.T) {
+	store, addr := startTranscriptSMTP(t, false)
+	conn, err := net.Dial("tcp", addr)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	br := bufio.NewReader(conn)
+	reply := func() string {
+		for {
+			line, err := br.ReadString('\n')
+			require.NoError(t, err)
+			if line[3] == ' ' {
+				return line[:3]
+			}
+		}
+	}
+	send := func(s string) {
+		_, err := fmt.Fprint(conn, s)
+		require.NoError(t, err)
+	}
+	require.Equal(t, "220", reply())
+	send("EHLO relay.test\r\n")
+	require.Equal(t, "250", reply())
+	for _, to := range []string{"first@aby.example.com", "second@cdz.example.com"} {
+		send("MAIL FROM:<a@a.com>\r\nRCPT TO:<" + to + ">\r\nDATA\r\n")
+		require.Equal(t, "250", reply())
+		require.Equal(t, "250", reply())
+		require.Equal(t, "354", reply())
+		send("Subject: secret\r\n\r\nbody line\r\n.\r\n")
+		require.Equal(t, "250", reply())
+	}
+
+	require.Equal(t, "EHLO relay.test\r\nMAIL FROM:<a@a.com>\r\nRCPT TO:<first@aby.example.com>\r\nDATA\r\n.\r\n", transcriptOf(t, store, "aby"))
+	require.Equal(t, "MAIL FROM:<a@a.com>\r\nRCPT TO:<second@cdz.example.com>\r\nDATA\r\n.\r\n", transcriptOf(t, store, "cdz"))
 }

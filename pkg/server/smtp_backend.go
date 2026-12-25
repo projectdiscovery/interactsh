@@ -73,7 +73,7 @@ func (s *interactshSession) Data(r io.Reader) error {
 	}
 	var transcript string
 	if s.transcript != nil {
-		transcript = s.transcript.transcript()
+		transcript = s.transcript.takeTranscript()
 	}
 	return s.srv.deliverSMTP(s.remote, s.from, s.to, body, transcript)
 }

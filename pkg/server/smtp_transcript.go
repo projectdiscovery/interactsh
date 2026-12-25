@@ -32,12 +32,16 @@ func (l transcriptListener) Accept() (net.Conn, error) {
 // bodies. go-smtp reads a BDAT message in another goroutine, so mu guards it.
 type transcriptConn struct {
 	net.Conn
-	mu       sync.Mutex
-	line     []byte
-	lines    []byte
-	dataSent bool
-	inData   bool
-	skip     int64
+	mu     sync.Mutex
+	line   []byte
+	lines  []byte
+	inData bool
+	skip   int64
+	// pending counts the lines read that go-smtp has not replied to yet, and
+	// dataReply is the position of the DATA reply among them, 0 if none. A
+	// pipelining client sends MAIL, RCPT and DATA before any reply.
+	pending   int
+	dataReply int
 }
 
 func (c *transcriptConn) Read(p []byte) (int, error) {
@@ -56,9 +60,18 @@ func (c *transcriptConn) Write(p []byte) (int, error) {
 func (c *transcriptConn) replied(p []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.dataSent {
-		c.dataSent = false
-		c.inData = bytes.HasPrefix(p, []byte("354"))
+	for _, line := range bytes.SplitAfter(p, []byte("\n")) {
+		// Only the last line of a reply has a space or nothing after the code.
+		if len(line) < 3 || (len(line) > 3 && line[3] == '-') || c.pending == 0 {
+			continue
+		}
+		c.pending--
+		if c.dataReply > 0 {
+			c.dataReply--
+			if c.dataReply == 0 {
+				c.inData = bytes.HasPrefix(line, []byte("354"))
+			}
+		}
 	}
 }
 
@@ -96,15 +109,17 @@ func (c *transcriptConn) endLine() {
 	if c.inData {
 		if cmd == "." {
 			c.inData = false
+			c.pending++
 			c.keep(line)
 		}
 		return
 	}
 	c.keep(line)
+	c.pending++
 	verb, arg, _ := strings.Cut(cmd, " ")
 	switch {
 	case strings.EqualFold(verb, "DATA"):
-		c.dataSent = true
+		c.dataReply = c.pending
 	case strings.EqualFold(verb, "BDAT"):
 		// The chunk follows at once, without waiting for a reply.
 		size, _, _ := strings.Cut(arg, " ")
@@ -124,4 +139,14 @@ func (c *transcriptConn) transcript() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return string(c.lines)
+}
+
+// takeTranscript returns the commands kept so far and drops them, so the next
+// message on the connection, often for another recipient, starts empty.
+func (c *transcriptConn) takeTranscript() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := string(c.lines)
+	c.lines = c.lines[:0]
+	return t
 }
