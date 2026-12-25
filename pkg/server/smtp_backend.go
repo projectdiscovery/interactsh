@@ -73,6 +73,9 @@ func (s *interactshSession) Data(r io.Reader) error {
 	}
 	var transcript string
 	if s.transcript != nil {
+		// Read the rest of an oversized message first: its closing "." is
+		// part of this message's commands, not the next one's.
+		_, _ = io.Copy(io.Discard, r)
 		transcript = s.transcript.takeTranscript()
 	}
 	return s.srv.deliverSMTP(s.remote, s.from, s.to, body, transcript)

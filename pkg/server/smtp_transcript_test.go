@@ -133,6 +133,57 @@ func selfSignedTLSConfig(t *testing.T) *tls.Config {
 	return &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
 }
 
+// go-smtp reads the end of a message larger than MaxBodySize after Data
+// returns; its closing "." belongs to that message, not to the next one.
+func TestSMTPTranscriptOversizedMessageKeepsItsDot(t *testing.T) {
+	store := &recordingStorage{Storage: newTestStorage(t)}
+	smtpSrv, err := NewSMTPServer(&Options{
+		Domains: []string{"example.com"}, ListenIP: "127.0.0.1", Storage: store, MaxBodySize: 16,
+		CorrelationIdLength: 2, CorrelationIdNonceLength: 1, Stats: &Metrics{},
+	})
+	require.NoError(t, err)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() { _ = smtpSrv.serve(smtpSrv.smtpServer, ln) }()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	br := bufio.NewReader(conn)
+	reply := func() string {
+		for {
+			line, err := br.ReadString('\n')
+			require.NoError(t, err)
+			if line[3] == ' ' {
+				return line[:3]
+			}
+		}
+	}
+	send := func(s string) {
+		_, err := fmt.Fprint(conn, s)
+		require.NoError(t, err)
+	}
+	require.Equal(t, "220", reply())
+	send("EHLO relay.test\r\n")
+	require.Equal(t, "250", reply())
+	for i, to := range []string{"first@aby.example.com", "second@cdz.example.com"} {
+		send("MAIL FROM:<a@a.com>\r\nRCPT TO:<" + to + ">\r\nDATA\r\n")
+		require.Equal(t, "250", reply())
+		require.Equal(t, "250", reply())
+		require.Equal(t, "354", reply())
+		body := "short\r\n"
+		if i == 0 {
+			body = strings.Repeat("long body line\r\n", 4000)
+		}
+		send(body + ".\r\n")
+		require.Equal(t, "250", reply())
+	}
+
+	require.Equal(t, "EHLO relay.test\r\nMAIL FROM:<a@a.com>\r\nRCPT TO:<first@aby.example.com>\r\nDATA\r\n.\r\n", transcriptOf(t, store, "aby"))
+	require.Equal(t, "MAIL FROM:<a@a.com>\r\nRCPT TO:<second@cdz.example.com>\r\nDATA\r\n.\r\n", transcriptOf(t, store, "cdz"))
+}
+
 // A pipelining client (Postfix by default) sends MAIL, RCPT and DATA at once,
 // so the replies to MAIL and RCPT come after DATA was read.
 func TestSMTPTranscriptSkipsBodyAfterPipelinedData(t *testing.T) {
