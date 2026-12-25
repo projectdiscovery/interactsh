@@ -685,8 +685,8 @@ func (c *Client) Close() error {
 
 	// a failed deregister can be retried, so the channel is closed only once
 	c.quitKeepAliveOnce.Do(func() { close(c.quitKeepAliveChan) })
-	// a renewal that reaches the server after the deregister request would
-	// register the session again
+	// a renewal that the server handles after the deregister request would
+	// register the session again; one that timed out here may still do so
 	c.keepAlive.Wait()
 
 	register := types.DeregisterRequest{
