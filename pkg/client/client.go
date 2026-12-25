@@ -324,6 +324,13 @@ func New(options *Options) (*Client, error) {
 				}
 				select {
 				case <-ticker.C:
+					// Close may have been called at the same moment as the tick
+					select {
+					case <-client.quitKeepAliveChan:
+						ticker.Stop()
+						return
+					default:
+					}
 					// todo: internal logic needs a complete redesign
 					pubKeyData, err := encodePublicKey(client.pubKey)
 					if err != nil {
