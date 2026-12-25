@@ -189,7 +189,7 @@ func TestWriteResponseFromDynamicRequestB64PathAndBodyKeepOrder(t *testing.T) {
 }
 
 func TestDynamicDelayFitsInWriteTimeout(t *testing.T) {
-	for _, seconds := range []int{math.MaxInt, math.MaxInt64 / int(time.Second), 100000, int(httpWriteTimeout / time.Second)} {
+	for _, seconds := range []int{math.MaxInt, math.MaxInt32, 100000, int(httpWriteTimeout / time.Second)} {
 		require.LessOrEqual(t, dynamicDelay(seconds), maxDynamicDelay, "delay=%d", seconds)
 	}
 	require.LessOrEqual(t, maxDynamicDelay, httpWriteTimeout/2)
