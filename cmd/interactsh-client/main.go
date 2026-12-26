@@ -167,15 +167,7 @@ func main() {
 		_ = fileutil.Unmarshal(fileutil.YAML, []byte(cliOptions.SessionFile), &sessionInfo)
 	}
 
-	client, err := client.New(&client.Options{
-		ServerURL:                cliOptions.ServerURL,
-		Token:                    cliOptions.Token,
-		DisableHTTPFallback:      cliOptions.DisableHTTPFallback,
-		CorrelationIdLength:      cliOptions.CorrelationIdLength,
-		CorrelationIdNonceLength: cliOptions.CorrelationIdNonceLength,
-		SessionInfo:              sessionInfo,
-		Logger:                   gologger.DefaultLogger,
-	})
+	client, err := client.New(newClientOptions(cliOptions, sessionInfo))
 	if err != nil {
 		gologger.Fatal().Msgf("Could not create client: %s\n", err)
 	}
@@ -337,6 +329,20 @@ func main() {
 			_ = client.Close()
 		}
 		os.Exit(1)
+	}
+}
+
+// newClientOptions maps the command line flags to the options of the client.
+func newClientOptions(cliOptions *options.CLIClientOptions, sessionInfo *options.SessionInfo) *client.Options {
+	return &client.Options{
+		ServerURL:                cliOptions.ServerURL,
+		Token:                    cliOptions.Token,
+		DisableHTTPFallback:      cliOptions.DisableHTTPFallback,
+		CorrelationIdLength:      cliOptions.CorrelationIdLength,
+		CorrelationIdNonceLength: cliOptions.CorrelationIdNonceLength,
+		SessionInfo:              sessionInfo,
+		KeepAliveInterval:        cliOptions.KeepAliveInterval,
+		Logger:                   gologger.DefaultLogger,
 	}
 }
 
