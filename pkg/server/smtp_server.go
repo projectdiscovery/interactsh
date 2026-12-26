@@ -122,9 +122,11 @@ func (h *SMTPServer) storeSMTPRecipients(remoteAddr net.Addr, from, rawRequest s
 	// captured a single uniqueID/fullID and stored it once after the loop, so
 	// later false-positive labels could overwrite the legitimate match and
 	// the interaction would be persisted under an unregistered id (issue #1362).
-	// A repeated unique id is skipped. Other unique ids of a correlation id
+	// A repeated unique id is skipped, and so is a label whose correlation id
+	// is not registered, before anything is encoded; at most
+	// maxRequestInteractions are stored. Other unique ids of a correlation id
 	// that already has the message are kept without the raw message.
-	storedUniqueIDs := make(map[string]struct{})
+	matches := newRequestInteractions()
 	storedCorrelationIDs := make(map[string]struct{})
 	for _, addr := range recipients {
 		if len(addr) <= h.options.GetIdLength() || !strings.Contains(addr, "@") {
@@ -133,13 +135,9 @@ func (h *SMTPServer) storeSMTPRecipients(remoteAddr net.Addr, from, rawRequest s
 		parts := strings.Split(addr[strings.LastIndex(addr, "@")+1:], ".")
 		for i, part := range parts {
 			normalizedPart := strings.ToLower(part)
-			if !h.options.isCorrelationID(normalizedPart) {
+			if !h.options.isCorrelationID(normalizedPart) || !matches.accept(h.options, normalizedPart, true) {
 				continue
 			}
-			if _, ok := storedUniqueIDs[normalizedPart]; ok {
-				continue
-			}
-			storedUniqueIDs[normalizedPart] = struct{}{}
 			correlationID := normalizedPart[:h.options.CorrelationIdLength]
 			raw := rawRequest
 			if _, ok := storedCorrelationIDs[correlationID]; ok {

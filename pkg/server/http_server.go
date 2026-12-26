@@ -21,6 +21,22 @@ import (
 	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/interactsh/pkg/types"
 	stringsutil "github.com/projectdiscovery/utils/strings"
+	"golang.org/x/net/netutil"
+)
+
+const (
+	// httpReadHeaderTimeout limits how long a client may take to send the
+	// request headers. The TLS handshake has to finish within it too.
+	httpReadHeaderTimeout = 10 * time.Second
+	// httpReadTimeout limits how long reading a whole request may take.
+	httpReadTimeout = time.Minute
+	// httpWriteTimeout limits how long writing a response may take.
+	httpWriteTimeout = time.Minute
+	// httpIdleTimeout limits how long a keep-alive connection is kept idle.
+	httpIdleTimeout = time.Minute
+	// httpMaxHeaderBytes limits the size of the request line and headers. It
+	// also bounds the header list of an HTTP/2 request.
+	httpMaxHeaderBytes = 64 << 10
 )
 
 // HTTPServer is a http server instance that listens both
@@ -108,8 +124,26 @@ func NewHTTPServer(options *Options) (*HTTPServer, error) {
 	if server.options.EnableMetrics {
 		router.Handle("/metrics", server.corsMiddleware(server.authMiddleware(http.HandlerFunc(server.metricsHandler))))
 	}
-	server.tlsserver = http.Server{Addr: formatAddress(options.ListenIP, options.HttpsPort), Handler: router, ErrorLog: log.New(&noopLogger{}, "", 0)}
-	server.nontlsserver = http.Server{Addr: formatAddress(options.ListenIP, options.HttpPort), Handler: router, ErrorLog: log.New(&noopLogger{}, "", 0)}
+	server.tlsserver = http.Server{
+		Addr:              formatAddress(options.ListenIP, options.HttpsPort),
+		Handler:           router,
+		ErrorLog:          log.New(&noopLogger{}, "", 0),
+		ReadHeaderTimeout: httpReadHeaderTimeout,
+		ReadTimeout:       httpReadTimeout,
+		WriteTimeout:      httpWriteTimeout,
+		IdleTimeout:       httpIdleTimeout,
+		MaxHeaderBytes:    httpMaxHeaderBytes,
+	}
+	server.nontlsserver = http.Server{
+		Addr:              formatAddress(options.ListenIP, options.HttpPort),
+		Handler:           router,
+		ErrorLog:          log.New(&noopLogger{}, "", 0),
+		ReadHeaderTimeout: httpReadHeaderTimeout,
+		ReadTimeout:       httpReadTimeout,
+		WriteTimeout:      httpWriteTimeout,
+		IdleTimeout:       httpIdleTimeout,
+		MaxHeaderBytes:    httpMaxHeaderBytes,
+	}
 	return server, nil
 }
 
@@ -122,17 +156,33 @@ func (h *HTTPServer) ListenAndServe(tlsConfig *tls.Config, httpAlive, httpsAlive
 		h.tlsserver.TLSConfig = tlsConfig
 
 		httpsAlive <- true
-		if err := h.tlsserver.ListenAndServeTLS("", ""); err != nil {
+		if err := h.listenAndServe(&h.tlsserver, true); err != nil {
 			gologger.Error().Msgf("Could not serve http on tls: %s\n", err)
 			httpsAlive <- false
 		}
 	}()
 
 	httpAlive <- true
-	if err := h.nontlsserver.ListenAndServe(); err != nil {
+	if err := h.listenAndServe(&h.nontlsserver, false); err != nil {
 		httpAlive <- false
 		gologger.Error().Msgf("Could not serve http: %s\n", err)
 	}
+}
+
+// listenAndServe is http.Server.ListenAndServe (or ListenAndServeTLS with the
+// certificates of server.TLSConfig) on a listener that accepts at most
+// MaxHTTPConnections connections at a time. Further connections wait in the
+// kernel backlog until one is closed.
+func (h *HTTPServer) listenAndServe(server *http.Server, useTLS bool) error {
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		return err
+	}
+	listener = netutil.LimitListener(listener, h.options.GetMaxHTTPConnections())
+	if useTLS {
+		return server.ServeTLS(listener, "", "")
+	}
+	return server.Serve(listener)
 }
 
 func (h *HTTPServer) logger(handler http.Handler) http.HandlerFunc {
@@ -196,22 +246,30 @@ func (h *HTTPServer) logger(handler http.Handler) http.HandlerFunc {
 			}
 		}
 
+		matches := newRequestInteractions()
 		if h.options.ScanEverywhere {
 			chunks := stringsutil.SplitAny(reqString, ".\n\t\"'")
 			for _, chunk := range chunks {
-				for part := range stringsutil.SlideWithLength(chunk, h.options.GetIdLength()) {
+				for part, wholeToken := range matches.windows(chunk, h.options.GetIdLength()) {
 					normalizedPart := strings.ToLower(part)
-					if h.options.isCorrelationID(normalizedPart) {
+					if h.options.isCorrelationID(normalizedPart) && matches.accept(h.options, normalizedPart, wholeToken) {
 						h.handleInteraction(r, normalizedPart, part, reqString, respString, host)
 					}
 				}
 			}
 		} else {
+			requestHost := r.Host
+			if hostOnly, _, err := net.SplitHostPort(r.Host); err == nil {
+				requestHost = hostOnly
+			}
+			if len(strings.TrimSuffix(requestHost, ".")) > maxHostLength {
+				return
+			}
 			parts := strings.Split(r.Host, ".")
 			for i, part := range parts {
-				for partChunk := range stringsutil.SlideWithLength(part, h.options.GetIdLength()) {
+				for partChunk, wholeToken := range matches.windows(part, h.options.GetIdLength()) {
 					normalizedPartChunk := strings.ToLower(partChunk)
-					if h.options.isCorrelationID(normalizedPartChunk) {
+					if h.options.isCorrelationID(normalizedPartChunk) && matches.accept(h.options, normalizedPartChunk, wholeToken) {
 						fullID := part
 						if i+1 <= len(parts) {
 							fullID = strings.Join(parts[:i+1], ".")
@@ -316,7 +374,7 @@ func (h *HTTPServer) defaultHandler(w http.ResponseWriter, req *http.Request) {
 				}
 			}
 			if delay := values.Get("delay"); delay != "" {
-				if parsed, err := strconv.Atoi(delay); err == nil && !waitDelay(req, parsed) {
+				if parsed, err := strconv.Atoi(delay); err == nil && !waitDelay(req, dynamicDelay(parsed)) {
 					return
 				}
 			}
@@ -372,14 +430,32 @@ func decodeB64BodyPath(path string) []byte {
 	return nil
 }
 
-// waitDelay waits for the requested number of seconds. It returns false when
-// the client went away first, so the handler does not stay busy (and keep the
-// connection) for the whole delay of a request nobody is waiting on.
-func waitDelay(req *http.Request, seconds int) bool {
+// maxDynamicDelay caps the delay query parameter at half the write timeout,
+// so a delayed response still fits in it. An uncapped sleep lets one request
+// hold a connection slot until the server restarts. A variable so that tests
+// can shorten it.
+var maxDynamicDelay = httpWriteTimeout / 2
+
+// dynamicDelay converts the delay query parameter (seconds) into a sleep of
+// at most maxDynamicDelay.
+func dynamicDelay(seconds int) time.Duration {
 	if seconds <= 0 {
+		return 0
+	}
+	if int64(seconds) >= int64(maxDynamicDelay/time.Second) {
+		return maxDynamicDelay
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// waitDelay waits for the given delay. It returns false when the client went
+// away first, so the handler does not stay busy (and keep the connection) for
+// the whole delay of a request nobody is waiting on.
+func waitDelay(req *http.Request, delay time.Duration) bool {
+	if delay <= 0 {
 		return true
 	}
-	timer := time.NewTimer(time.Duration(seconds) * time.Second)
+	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
 	case <-timer.C:
@@ -419,7 +495,7 @@ func writeResponseFromDynamicRequest(w http.ResponseWriter, req *http.Request) {
 	}
 	if delay := values.Get("delay"); delay != "" {
 		parsed, _ := strconv.Atoi(delay)
-		if !waitDelay(req, parsed) {
+		if !waitDelay(req, dynamicDelay(parsed)) {
 			return
 		}
 	}
@@ -441,11 +517,16 @@ func writeResponseFromDynamicRequest(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
+// maxControlBodySize bounds the JSON body of a register or deregister request.
+// A request with an 8192-bit key is under 4 KiB.
+const maxControlBodySize = 64 << 10
+
 type RegisterRequest = types.RegisterRequest
 
 // registerHandler is a handler for client register requests
 func (h *HTTPServer) registerHandler(w http.ResponseWriter, req *http.Request) {
 	r := &RegisterRequest{}
+	req.Body = http.MaxBytesReader(w, req.Body, maxControlBodySize)
 	if err := json.NewDecoder(req.Body).Decode(r); err != nil {
 		gologger.Warning().Msgf("Could not decode json body: %s\n", err)
 		jsonError(w, fmt.Sprintf("could not decode json body: %s", err), http.StatusBadRequest)
@@ -487,6 +568,7 @@ type DeregisterRequest = types.DeregisterRequest
 // deregisterHandler is a handler for client deregister requests
 func (h *HTTPServer) deregisterHandler(w http.ResponseWriter, req *http.Request) {
 	r := &DeregisterRequest{}
+	req.Body = http.MaxBytesReader(w, req.Body, maxControlBodySize)
 	if err := json.NewDecoder(req.Body).Decode(r); err != nil {
 		gologger.Warning().Msgf("Could not decode json body: %s\n", err)
 		jsonError(w, fmt.Sprintf("could not decode json body: %s", err), http.StatusBadRequest)

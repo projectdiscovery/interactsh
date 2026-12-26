@@ -23,6 +23,8 @@ type Interaction struct {
 	// Timestamp is the timestamp for the interaction
 	Timestamp time.Time           `json:"timestamp"`
 	AsnInfo   []map[string]string `json:"asninfo,omitempty"`
+	// Note is the note the client attached to the payload, never sent by the server.
+	Note string `json:"note,omitempty"`
 }
 
 // RegisterRequest is a request for client registration to interactsh server.

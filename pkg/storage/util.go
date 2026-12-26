@@ -14,6 +14,11 @@ import (
 	"strings"
 )
 
+// maxRSAKeyBits is the largest RSA modulus accepted at registration. The server
+// performs one RSA-OAEP encryption with the client's key, and the cost of that
+// operation grows with the square of the modulus size.
+const maxRSAKeyBits = 8192
+
 // ParseB64RSAPublicKeyFromPEM parses a base64 encoded rsa pem to a public key structure
 func ParseB64RSAPublicKeyFromPEM(pubPEM string) (*rsa.PublicKey, error) {
 	decoded, err := base64.StdEncoding.DecodeString(pubPEM)
@@ -33,6 +38,9 @@ func ParseB64RSAPublicKeyFromPEM(pubPEM string) (*rsa.PublicKey, error) {
 
 	switch pub := pub.(type) {
 	case *rsa.PublicKey:
+		if pub.N.BitLen() > maxRSAKeyBits {
+			return nil, errors.New("rsa key is too large")
+		}
 		return pub, nil
 	default:
 		break // fall through

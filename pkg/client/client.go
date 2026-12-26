@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -55,6 +56,8 @@ const (
 // Client is a client for communicating with interactsh server instance.
 type Client struct {
 	busy                     sync.RWMutex
+	notesMu                  sync.RWMutex
+	notes                    map[string]string
 	State                    atomic.Value
 	correlationID            string
 	secretKey                string
@@ -65,6 +68,7 @@ type Client struct {
 	quitChan                 chan struct{}
 	quitKeepAliveChan        chan struct{}
 	quitKeepAliveOnce        sync.Once
+	keepAlive                sync.WaitGroup
 	disableHTTPFallback      bool
 	token                    string
 	correlationIdLength      int
@@ -134,6 +138,10 @@ func verifyTLS(t *http.Transport) (*http.Transport, error) {
 	return verifying, nil
 }
 
+// verifyDrainTimeout bounds how long New reads the body of the TLS
+// verification response before it gives up on reusing that connection
+var verifyDrainTimeout = 5 * time.Second
+
 // New creates a new client instance based on provided options
 func New(options *Options) (*Client, error) {
 	// if correlation id lengths and nonce are not specified fallback to default:
@@ -199,9 +207,26 @@ func New(options *Options) (*Client, error) {
 		if !stringsutil.HasPrefixAnyI(interactshServerURL, "https://") {
 			interactshServerURL = fmt.Sprintf("https://%s", interactshServerURL)
 		}
-		if _, err := httpclient.HTTPClient.Get(interactshServerURL); err != nil {
+		verifyCtx, cancelVerify := context.WithCancel(context.Background())
+		verifyReq, err := http.NewRequestWithContext(verifyCtx, http.MethodGet, interactshServerURL, nil)
+		if err != nil {
+			cancelVerify()
 			return nil, errkit.Wrap(err, "certificate verification failed")
 		}
+		resp, err := httpclient.HTTPClient.Do(verifyReq)
+		if err != nil {
+			cancelVerify()
+			return nil, errkit.Wrap(err, "certificate verification failed")
+		}
+		// only the handshake matters: drain and close the body so the
+		// connection goes back to the pool instead of staying open. A body
+		// over 64 KiB, or one that stalls, is cut off and its connection
+		// closed rather than reused, so New never blocks on it
+		stopDrain := time.AfterFunc(verifyDrainTimeout, cancelVerify)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+		stopDrain.Stop()
+		_ = resp.Body.Close()
+		cancelVerify()
 	}
 
 	var correlationID, secretKey, token string
@@ -251,6 +276,7 @@ func New(options *Options) (*Client, error) {
 				return nil, errors.New("tls enforced - session server URL is not https")
 			}
 		}
+		client.notes = maps.Clone(options.SessionInfo.Notes)
 		privKey, err := x509.ParsePKCS1PrivateKey([]byte(options.SessionInfo.PrivateKey))
 		if err != nil {
 			return nil, errkit.Wrap(err, "failed to parse private key")
@@ -288,7 +314,9 @@ func New(options *Options) (*Client, error) {
 	client.quitKeepAliveChan = make(chan struct{})
 	if options.KeepAliveInterval > 0 {
 		ticker := time.NewTicker(options.KeepAliveInterval)
+		client.keepAlive.Add(1)
 		go func() {
+			defer client.keepAlive.Done()
 			for {
 				// exit if the client is closed
 				if client.State.Load() == Closed {
@@ -296,6 +324,13 @@ func New(options *Options) (*Client, error) {
 				}
 				select {
 				case <-ticker.C:
+					// Close may have been called at the same moment as the tick
+					select {
+					case <-client.quitKeepAliveChan:
+						ticker.Stop()
+						return
+					default:
+					}
 					// todo: internal logic needs a complete redesign
 					pubKeyData, err := encodePublicKey(client.pubKey)
 					if err != nil {
@@ -506,6 +541,7 @@ func (c *Client) StartPolling(duration time.Duration, callback InteractionCallba
 func (c *Client) getInteractions(callback InteractionCallback) error {
 	c.busy.RLock()
 	defer c.busy.RUnlock()
+	callback = c.withNotes(callback)
 
 	builder := &strings.Builder{}
 	builder.WriteString(c.serverURL.String())
@@ -649,6 +685,9 @@ func (c *Client) Close() error {
 
 	// a failed deregister can be retried, so the channel is closed only once
 	c.quitKeepAliveOnce.Do(func() { close(c.quitKeepAliveChan) })
+	// a renewal that the server handles after the deregister request would
+	// register the session again; one that timed out here may still do so
+	c.keepAlive.Wait()
 
 	register := types.DeregisterRequest{
 		CorrelationID: c.correlationID,
@@ -783,6 +822,28 @@ func (c *Client) URL() string {
 	return URL
 }
 
+// SetNote attaches a note to a payload returned by URL. Interactions with that
+// payload carry it in Interaction.Note, and SaveSessionTo keeps it, because a
+// payload can be triggered days after it was generated.
+func (c *Client) SetNote(payload, note string) {
+	id, _, _ := strings.Cut(payload, ".")
+	c.notesMu.Lock()
+	defer c.notesMu.Unlock()
+	if c.notes == nil {
+		c.notes = make(map[string]string)
+	}
+	c.notes[id] = note
+}
+
+func (c *Client) withNotes(callback InteractionCallback) InteractionCallback {
+	return func(interaction *types.Interaction) {
+		c.notesMu.RLock()
+		interaction.Note = c.notes[interaction.UniqueID]
+		c.notesMu.RUnlock()
+		callback(interaction)
+	}
+}
+
 // decryptMessage decrypts an AES-256-RSA-OAEP encrypted message to string
 func (c *Client) decryptMessage(key string, secureMessage string) ([]byte, error) {
 	decodedKey, err := base64.StdEncoding.DecodeString(key)
@@ -835,6 +896,9 @@ func (c *Client) SaveSessionTo(filename string) error {
 		SecretKey:     c.secretKey,
 		PublicKey:     publicKeyData,
 	}
+	c.notesMu.RLock()
+	sessionInfo.Notes = maps.Clone(c.notes)
+	c.notesMu.RUnlock()
 	data, err := yaml.Marshal(sessionInfo)
 	if err != nil {
 		return err
