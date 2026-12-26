@@ -2,9 +2,11 @@ package server
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -19,19 +21,38 @@ type interactshBackend struct {
 }
 
 func (b *interactshBackend) NewSession(c *smtp.Conn) (smtp.Session, error) {
+	transcript, _ := c.Conn().(*transcriptConn)
 	return &interactshSession{
-		srv:    b.srv,
-		remote: c.Conn().RemoteAddr(),
+		srv:        b.srv,
+		remote:     c.Conn().RemoteAddr(),
+		transcript: transcript,
 	}, nil
 }
 
+// errAbandonedTransaction refuses MAIL on a connection that abandoned a
+// transaction. The 4xx reply makes a sender retry on a new connection.
+var errAbandonedTransaction = errors.New("a transaction was abandoned on this connection, reconnect to send another message")
+
 // interactshSession accepts all mail and auth, then forwards message bodies
 // to the existing interaction storage path.
+//
+// go-smtp reads a BDAT message in a goroutine and does not wait for it when
+// the transaction is reset. If the next BDAT transaction starts before that
+// goroutine ends, the old result goes to the new transaction and one of the
+// two goroutines blocks for ever, keeping its connection in memory
+// (emersion/go-smtp#326). So once a transaction with recipients is reset
+// before its message was read to the end, the session accepts no further
+// MAIL. mu guards the fields below, which Data reads from that goroutine.
 type interactshSession struct {
-	srv    *SMTPServer
-	remote net.Addr
-	from   string
-	to     []string
+	srv        *SMTPServer
+	remote     net.Addr
+	transcript *transcriptConn
+
+	mu        sync.Mutex
+	from      string
+	to        []string
+	complete  bool
+	abandoned bool
 }
 
 func (s *interactshSession) AuthMechanisms() []string {
@@ -52,28 +73,63 @@ func (s *interactshSession) Auth(mech string) (sasl.Server, error) {
 }
 
 func (s *interactshSession) Mail(from string, _ *smtp.MailOptions) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.abandoned {
+		return errAbandonedTransaction
+	}
 	s.from = from
 	return nil
 }
 
 func (s *interactshSession) Rcpt(to string, _ *smtp.RcptOptions) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.to = append(s.to, to)
 	return nil
 }
 
-// Data keeps at most MaxBodySize bytes of the message. The rest is read and
-// dropped by go-smtp, so a large message is still recorded, truncated.
+// Data keeps at most MaxBodySize bytes of the message, so a large message is
+// still recorded, truncated. It then reads and drops the rest, and sets
+// complete only when that read reaches the end: an aborted BDAT transaction
+// fails it with smtp.ErrDataReset, after a message over MaxBodySize was
+// already recorded.
 func (s *interactshSession) Data(r io.Reader) error {
 	body, err := io.ReadAll(io.LimitReader(r, s.srv.options.GetMaxBodySize()))
 	if err != nil {
 		return err
 	}
-	return s.srv.deliverSMTP(s.remote, s.from, s.to, body)
+	s.mu.Lock()
+	from, to := s.from, s.to
+	s.mu.Unlock()
+	// Read the rest of an oversized message first: its closing "." is part of
+	// this message's commands, not the next one's.
+	_, drainErr := io.Copy(io.Discard, r)
+	var transcript string
+	if s.transcript != nil {
+		transcript = s.transcript.takeTranscript()
+	}
+	if err := s.srv.deliverSMTP(s.remote, from, to, body, transcript); err != nil {
+		return err
+	}
+	if drainErr != nil {
+		return drainErr
+	}
+	s.mu.Lock()
+	s.complete = true
+	s.mu.Unlock()
+	return nil
 }
 
 func (s *interactshSession) Reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.to) > 0 && !s.complete {
+		s.abandoned = true
+	}
 	s.from = ""
 	s.to = nil
+	s.complete = false
 }
 
 func (s *interactshSession) Logout() error {
@@ -98,7 +154,7 @@ func (a *acceptLoginServer) Next(response []byte) (challenge []byte, done bool, 
 	}
 }
 
-func (h *SMTPServer) deliverSMTP(remoteAddr net.Addr, from string, to []string, body []byte) error {
+func (h *SMTPServer) deliverSMTP(remoteAddr net.Addr, from string, to []string, body []byte, transcript string) error {
 	atomic.AddUint64(&h.options.Stats.Smtp, 1)
 
 	buf := bytes.NewBuffer(makeSMTPHeaders(remoteAddr, h.options.Domains[0], to))
@@ -106,7 +162,7 @@ func (h *SMTPServer) deliverSMTP(remoteAddr net.Addr, from string, to []string, 
 	dataString := buf.String()
 
 	gologger.Debug().Msgf("New SMTP request: %s %s %v %s\n", remoteAddr, from, to, dataString)
-	h.storeSMTPRecipients(remoteAddr, from, dataString, to)
+	h.storeSMTPRecipients(remoteAddr, from, dataString, transcript, to)
 	return nil
 }
 

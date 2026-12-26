@@ -18,11 +18,15 @@ type Interaction struct {
 	RawResponse string `json:"raw-response,omitempty"`
 	// SMTPFrom is the mail form field
 	SMTPFrom string `json:"smtp-from,omitempty"`
+	// SMTPTranscript is the commands the SMTP client sent, without message bodies.
+	SMTPTranscript string `json:"smtp-transcript,omitempty"`
 	// RemoteAddress is the remote address for interaction
 	RemoteAddress string `json:"remote-address"`
 	// Timestamp is the timestamp for the interaction
 	Timestamp time.Time           `json:"timestamp"`
 	AsnInfo   []map[string]string `json:"asninfo,omitempty"`
+	// Note is the note the client attached to the payload, never sent by the server.
+	Note string `json:"note,omitempty"`
 }
 
 // RegisterRequest is a request for client registration to interactsh server.

@@ -1,0 +1,106 @@
+package storage
+
+import (
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/require"
+)
+
+func newMiniredisStorage(t *testing.T, evictionTTL time.Duration, maxShared int) (*StorageRedis, *miniredis.Miniredis) {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	store, err := NewRedis(&RedisOptions{
+		Client:                redis.NewClient(&redis.Options{Addr: mr.Addr()}),
+		EvictionTTL:           evictionTTL,
+		EvictionStrategy:      EvictionStrategySliding,
+		MaxSharedInteractions: maxShared,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	return store, mr
+}
+
+// TestRedisEvictsIdleConsumers checks that a consumer that stopped polling is
+// evicted under the sliding strategy while another consumer keeps the shared
+// keys alive, so the bucket is dropped once the last live consumer leaves.
+func TestRedisEvictsIdleConsumers(t *testing.T) {
+	const ttl = 200 * time.Millisecond
+	store, mr := newMiniredisStorage(t, ttl, 0)
+	require.NoError(t, store.SetID("bucket"))
+	require.NoError(t, store.AddInteractionWithId("bucket", []byte("interaction")))
+
+	// Wall clock for the scripts, TTL clock for miniredis.
+	elapse := func(d time.Duration) {
+		time.Sleep(d)
+		mr.FastForward(d)
+	}
+
+	_, err := store.GetInteractionsWithIdForConsumer("bucket", "gone")
+	require.NoError(t, err)
+	elapse(ttl * 6 / 10)
+	_, err = store.GetInteractionsWithIdForConsumer("bucket", "live")
+	require.NoError(t, err)
+	elapse(ttl * 6 / 10)
+
+	// "gone" has been idle for longer than the TTL; "live" polls again.
+	_, err = store.GetInteractionsWithIdForConsumer("bucket", "live")
+	require.NoError(t, err)
+	require.NoError(t, store.RemoveConsumer("bucket", "live"))
+	require.False(t, mr.Exists(store.dataKey("bucket")), "an idle consumer kept the shared data alive")
+}
+
+// TestRedisConsumerScriptsDoNotWalkConsumers checks that the number of Redis
+// commands run by a poll and by a deregister of a shared id does not depend on
+// how many consumers the id has.
+func TestRedisConsumerScriptsDoNotWalkConsumers(t *testing.T) {
+	commands := func(t *testing.T, consumers int) (poll, remove int) {
+		store, mr := newMiniredisStorage(t, time.Hour, 4)
+		require.NoError(t, store.SetID("bucket"))
+		for i := range consumers {
+			_, err := store.GetInteractionsWithIdForConsumer("bucket", fmt.Sprintf("c%d", i))
+			require.NoError(t, err)
+		}
+		// More than MaxSharedInteractions, so the poll also trims.
+		for range 8 {
+			require.NoError(t, store.AddInteractionWithId("bucket", []byte("interaction")))
+		}
+
+		before := mr.CommandCount()
+		unseen, err := store.GetInteractionsWithIdForConsumer("bucket", "c0")
+		require.NoError(t, err)
+		require.Len(t, unseen, 8)
+		poll = mr.CommandCount() - before
+
+		before = mr.CommandCount()
+		require.NoError(t, store.RemoveConsumer("bucket", "c0"))
+		remove = mr.CommandCount() - before
+		return poll, remove
+	}
+
+	poll, remove := commands(t, 2)
+	pollMany, removeMany := commands(t, 500)
+	require.Equal(t, poll, pollMany, "poll cost grows with the number of consumers")
+	require.Equal(t, remove, removeMany, "deregister cost grows with the number of consumers")
+}
+
+// TestRedisRemoveConsumerWithoutOffsets checks that a deregister still
+// succeeds, and keeps the shared data, when consumers are left in the
+// last-seen set but the offsets set is gone (for example after the two keys
+// expired a moment apart).
+func TestRedisRemoveConsumerWithoutOffsets(t *testing.T) {
+	store, mr := newMiniredisStorage(t, time.Hour, 0)
+	require.NoError(t, store.SetID("bucket"))
+	require.NoError(t, store.AddInteractionWithId("bucket", []byte("interaction")))
+	for _, consumer := range []string{"a", "b"} {
+		_, err := store.GetInteractionsWithIdForConsumer("bucket", consumer)
+		require.NoError(t, err)
+	}
+	mr.Del(store.offsetsKey("bucket"))
+
+	require.NoError(t, store.RemoveConsumer("bucket", "a"))
+	require.True(t, mr.Exists(store.dataKey("bucket")), "shared data dropped while a consumer is left")
+}

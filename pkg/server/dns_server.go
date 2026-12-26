@@ -14,7 +14,18 @@ import (
 	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/interactsh/pkg/server/acme"
 	stringsutil "github.com/projectdiscovery/utils/strings"
+	"golang.org/x/net/netutil"
 	"gopkg.in/yaml.v3"
+)
+
+const (
+	// dnsTCPWriteTimeout bounds each write of a reply over TCP.
+	dnsTCPWriteTimeout = 2 * time.Second
+	// dnsTCPMaxConns caps concurrent DNS over TCP connections; further
+	// clients wait in the accept queue until one closes. It stays a constant,
+	// not a flag: each slot is bounded by miekg's idle timeout and 128 queries
+	// per connection, so a flag can follow if operators need one.
+	dnsTCPMaxConns = 1024
 )
 
 // DNSServer is a DNS server instance that listens on port 53.
@@ -27,6 +38,7 @@ type DNSServer struct {
 	server        *dns.Server
 	customRecords *customDNSRecords
 	TxtRecord     string // used for ACME verification
+	maxTCPConns   int
 }
 
 // NewDNSServer returns a new DNS server.
@@ -52,11 +64,13 @@ func NewDNSServer(network string, options *Options) *DNSServer {
 		nsDomains:     nsDomains,
 		timeToLive:    3600,
 		customRecords: newCustomDNSRecordsServer(options.CustomRecords, options.Domains),
+		maxTCPConns:   dnsTCPMaxConns,
 	}
 	server.server = &dns.Server{
-		Addr:    formatAddress(options.ListenIP, options.DnsPort),
-		Net:     network,
-		Handler: server,
+		Addr:         formatAddress(options.ListenIP, options.DnsPort),
+		Net:          network,
+		Handler:      server,
+		WriteTimeout: dnsTCPWriteTimeout,
 	}
 	return server
 }
@@ -67,15 +81,73 @@ func (h *DNSServer) ListenAndServe(dnsAlive chan bool) {
 	// ListenAndServe races the first query on a loaded machine, which then
 	// reads ICMP port-unreachable as "connection refused".
 	h.server.NotifyStartedFunc = func() { dnsAlive <- true }
-	if err := h.server.ListenAndServe(); err != nil {
+	if err := h.listenAndServe(); err != nil {
 		gologger.Error().Msgf("Could not listen for %s DNS on %s (%s)\n", strings.ToUpper(h.server.Net), h.server.Addr, err)
 		dnsAlive <- false
 	}
 }
 
+func (h *DNSServer) listenAndServe() error {
+	if h.server.Net != "tcp" {
+		return h.server.ListenAndServe()
+	}
+	listener, err := net.Listen(h.server.Net, h.server.Addr)
+	if err != nil {
+		return err
+	}
+	return h.serveTCP(listener)
+}
+
+// serveTCP serves DNS over TCP on listener with a cap on concurrent
+// connections and a deadline on every write. miekg/dns documents
+// Server.WriteTimeout but never applies it (miekg/dns#1559): a client that
+// stops reading would block the connection's goroutine in Write forever,
+// and its read and idle timeouts would never run.
+func (h *DNSServer) serveTCP(listener net.Listener) error {
+	h.server.Listener = &writeDeadlineListener{
+		Listener: netutil.LimitListener(listener, h.maxTCPConns),
+		timeout:  h.server.WriteTimeout,
+	}
+	return h.server.ActivateAndServe()
+}
+
+// writeDeadlineListener wraps accepted connections in writeDeadlineConn.
+type writeDeadlineListener struct {
+	net.Listener
+	timeout time.Duration
+}
+
+func (l *writeDeadlineListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &writeDeadlineConn{Conn: conn, timeout: l.timeout}, nil
+}
+
+// writeDeadlineConn sets a write deadline before every write and closes
+// the connection when a write fails, since the reply stream is then broken.
+type writeDeadlineConn struct {
+	net.Conn
+	timeout time.Duration
+}
+
+func (c *writeDeadlineConn) Write(b []byte) (int, error) {
+	if err := c.SetWriteDeadline(time.Now().Add(c.timeout)); err != nil {
+		return 0, err
+	}
+	n, err := c.Conn.Write(b)
+	if err != nil {
+		_ = c.Close()
+	}
+	return n, err
+}
+
 // ServeDNS is the default handler for DNS queries.
 func (h *DNSServer) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
-	atomic.AddUint64(&h.options.Stats.Dns, 1)
+	if h.options.Stats != nil {
+		atomic.AddUint64(&h.options.Stats.Dns, 1)
+	}
 
 	m := new(dns.Msg)
 	m.SetReply(r)
@@ -86,6 +158,20 @@ func (h *DNSServer) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 
+	// Refuse the whole message when any name is outside the configured zones.
+	// An ACME prefix does not bypass this: challenges for this server are in zone.
+	if len(h.options.Domains) > 0 {
+		for _, question := range r.Question {
+			if !h.isConfiguredDomain(question.Name) {
+				m.Rcode = dns.RcodeRefused
+				if err := w.WriteMsg(m); err != nil {
+					gologger.Warning().Msgf("Could not write DNS response: \n%s\n %s\n", m.String(), err)
+				}
+				return
+			}
+		}
+	}
+
 	isDNSChallenge := false
 	for _, question := range r.Question {
 		domain := question.Name
@@ -93,29 +179,28 @@ func (h *DNSServer) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		// Handle DNS server cases for ACME server
 		if strings.HasPrefix(strings.ToLower(domain), acme.DNSChallengeString) {
 			isDNSChallenge = true
-
 			gologger.Debug().Msgf("Got acme dns request: \n%s\n", r.String())
 
 			switch question.Qtype {
 			case dns.TypeSOA:
 				h.handleSOA(domain, m)
 			case dns.TypeTXT:
-				err := h.handleACMETXTChallenge(domain, m)
-				if err != nil {
-					fmt.Printf("handleACMETXTChallenge for zone %s err: %+v\n", domain, err)
-					return
+				// No stored challenge is an empty answer, not a reason to drop the
+				// reply: returning here left the resolver waiting for a timeout.
+				if err := h.handleACMETXTChallenge(domain, m); err != nil {
+					gologger.Debug().Msgf("handleACMETXTChallenge for zone %s: %s\n", domain, err)
 				}
 			case dns.TypeNS:
 				h.handleNS(domain, m)
 			case dns.TypeA, dns.TypeAAAA:
-				h.handleACNAMEANY(domain, m)
+				h.handleACNAMEANY(domain, question.Qtype, m)
 			}
 
 			gologger.Debug().Msgf("Got acme dns response: \n%s\n", m.String())
 		} else {
 			switch question.Qtype {
 			case dns.TypeA, dns.TypeAAAA, dns.TypeCNAME, dns.TypeANY:
-				h.handleACNAMEANY(domain, m)
+				h.handleACNAMEANY(domain, question.Qtype, m)
 			case dns.TypeMX:
 				h.handleMX(domain, m)
 			case dns.TypeNS:
@@ -139,6 +224,23 @@ func (h *DNSServer) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	}
 }
 
+// isConfiguredDomain reports whether domain is exactly a configured domain or one of its subdomains.
+func (h *DNSServer) isConfiguredDomain(domain string) bool {
+	return h.matchingDomain(domain) != ""
+}
+
+// matchingDomain returns the configured domain that contains domain, using a label boundary.
+func (h *DNSServer) matchingDomain(domain string) string {
+	domain = dns.Fqdn(domain)
+	for _, configuredDomain := range h.options.Domains {
+		configuredDotDomain := dns.Fqdn(configuredDomain)
+		if strings.EqualFold(domain, configuredDotDomain) || stringsutil.HasSuffixI(domain, "."+configuredDotDomain) {
+			return configuredDomain
+		}
+	}
+	return ""
+}
+
 // handleACMETXTChallenge handles solving of ACME TXT challenge with the given provider
 func (h *DNSServer) handleACMETXTChallenge(zone string, m *dns.Msg) error {
 	records, err := h.options.ACMEStore.GetRecords(context.Background(), strings.ToLower(zone))
@@ -157,13 +259,7 @@ func (h *DNSServer) handleACMETXTChallenge(zone string, m *dns.Msg) error {
 }
 
 // handleACNAMEANY handles A, CNAME or ANY queries for DNS server
-func (h *DNSServer) handleACNAMEANY(zone string, m *dns.Msg) {
-	// Determine the query type from the question
-	var qtype = dns.TypeA
-	if len(m.Question) > 0 {
-		qtype = m.Question[0].Qtype
-	}
-
+func (h *DNSServer) handleACNAMEANY(zone string, qtype uint16, m *dns.Msg) {
 	// Check for custom records
 	customRecords := h.customRecords.checkCustomResponse(zone, qtype)
 	if len(customRecords) > 0 {
@@ -302,14 +398,7 @@ func (h *DNSServer) handleInteraction(domain string, w dns.ResponseWriter, r *dn
 
 	gologger.Debug().Msgf("New DNS request: %s\n", requestMsg)
 
-	var foundDomain string
-	for _, configuredDomain := range h.options.Domains {
-		configuredDotDomain := dns.Fqdn(configuredDomain)
-		if stringsutil.HasSuffixI(domain, configuredDotDomain) {
-			foundDomain = configuredDomain
-			break
-		}
-	}
+	foundDomain := h.matchingDomain(domain)
 
 	host, _, _ := net.SplitHostPort(w.RemoteAddr().String())
 
@@ -347,12 +436,13 @@ func (h *DNSServer) handleInteraction(domain string, w dns.ResponseWriter, r *dn
 		}, uniqueID[:h.options.CorrelationIdLength])
 	}
 
+	matches := newRequestInteractions()
 	if h.options.ScanEverywhere {
 		chunks := stringsutil.SplitAny(requestMsg, ".\n\t\"'")
 		for _, chunk := range chunks {
-			for part := range stringsutil.SlideWithLength(chunk, h.options.GetIdLength()) {
+			for part, wholeToken := range matches.windows(chunk, h.options.GetIdLength()) {
 				normalizedPart := strings.ToLower(part)
-				if h.options.isCorrelationID(normalizedPart) {
+				if h.options.isCorrelationID(normalizedPart) && matches.accept(h.options, normalizedPart, wholeToken) {
 					storeMatch(normalizedPart, part)
 				}
 			}
@@ -362,9 +452,9 @@ func (h *DNSServer) handleInteraction(domain string, w dns.ResponseWriter, r *dn
 
 	parts := strings.Split(domain, ".")
 	for i, part := range parts {
-		for partChunk := range stringsutil.SlideWithLength(part, h.options.GetIdLength()) {
+		for partChunk, wholeToken := range matches.windows(part, h.options.GetIdLength()) {
 			normalizedPartChunk := strings.ToLower(partChunk)
-			if !h.options.isCorrelationID(normalizedPartChunk) {
+			if !h.options.isCorrelationID(normalizedPartChunk) || !matches.accept(h.options, normalizedPartChunk, wholeToken) {
 				continue
 			}
 			fullID := part
@@ -592,6 +682,16 @@ func (c *customDNSRecords) checkCustomResponse(zone string, recordType uint16) [
 		}
 	}
 
+	// A name with a CNAME has no other data (RFC 1034 3.6.2), so its CNAME answers every query type
+	// and resolvers follow it. ACM's DNS validation, for one, looks up TXT through its CNAME.
+	if len(filtered) == 0 {
+		for _, config := range configs {
+			if config.Type == "CNAME" {
+				filtered = append(filtered, config)
+			}
+		}
+	}
+
 	return filtered
 }
 
@@ -607,7 +707,7 @@ func (h *DNSServer) addCustomRecordToMessage(record CustomRecordConfig, zone str
 	switch record.Type {
 	case "A":
 		ip := net.ParseIP(record.Value)
-		if ip == nil {
+		if ip == nil || ip.To4() == nil {
 			return fmt.Errorf("invalid IPv4 address for A record: %s", record.Value)
 		}
 		m.Answer = append(m.Answer, &dns.A{
@@ -641,7 +741,7 @@ func (h *DNSServer) addCustomRecordToMessage(record CustomRecordConfig, zone str
 	case "TXT":
 		m.Answer = append(m.Answer, &dns.TXT{
 			Hdr: dns.RR_Header{Name: zone, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: ttl},
-			Txt: []string{record.Value},
+			Txt: splitTXT(record.Value),
 		})
 	case "NS":
 		m.Answer = append(m.Answer, &dns.NS{
@@ -654,3 +754,38 @@ func (h *DNSServer) addCustomRecordToMessage(record CustomRecordConfig, zone str
 
 	return nil
 }
+
+// splitTXT splits a TXT value into character-strings that each decode to at
+// most 255 wire bytes, the most one string can carry. A longer single string
+// cannot be packed, which made the whole reply fail to send. Chunk boundaries
+// never break an escape sequence: the packer decodes escapes per string and
+// drops a trailing backslash, so splitting one across strings would corrupt
+// the wire value.
+func splitTXT(value string) []string {
+	const maxChunk = 255
+	var chunks []string
+	start, decoded := 0, 0
+	for i := 0; i < len(value); {
+		raw, dec := 1, 1
+		if value[i] == '\\' {
+			rest := value[i+1:]
+			switch {
+			case len(rest) >= 3 && isDigit(rest[0]) && isDigit(rest[1]) && isDigit(rest[2]):
+				raw = 4 // \DDD, one wire byte
+			case len(rest) >= 1:
+				raw = 2 // \X, one wire byte
+			default:
+				raw, dec = 1, 0 // trailing lone backslash, the packer drops it
+			}
+		}
+		if decoded+dec > maxChunk {
+			chunks = append(chunks, value[start:i])
+			start, decoded = i, 0
+		}
+		decoded += dec
+		i += raw
+	}
+	return append(chunks, value[start:])
+}
+
+func isDigit(b byte) bool { return b >= '0' && b <= '9' }

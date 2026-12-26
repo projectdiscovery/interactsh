@@ -5,8 +5,8 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	jsoniter "github.com/json-iterator/go"
 	"github.com/google/uuid"
+	jsoniter "github.com/json-iterator/go"
 	"github.com/redis/go-redis/v9"
 	"github.com/rs/xid"
 	"github.com/stretchr/testify/require"
