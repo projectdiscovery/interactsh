@@ -93,6 +93,9 @@ type Options struct {
 	// MaxBodySize is the maximum size in bytes of an HTTP request body or an
 	// SMTP message kept in an interaction. Zero means DefaultMaxBodySize.
 	MaxBodySize int64
+	// MaxHTTPConnections is the maximum number of simultaneous connections
+	// on each of the HTTP and HTTPS ports. Zero means DefaultMaxHTTPConnections.
+	MaxHTTPConnections int
 
 	// Ftp indicates the FTP server is enabled, so uploaded files are also
 	// reachable over ftp://
@@ -149,6 +152,18 @@ func (options *Options) GetMaxBodySize() int64 {
 		return DefaultMaxBodySize
 	}
 	return options.MaxBodySize
+}
+
+// DefaultMaxHTTPConnections is the default for Options.MaxHTTPConnections.
+const DefaultMaxHTTPConnections = 10000
+
+// GetMaxHTTPConnections returns the maximum number of simultaneous
+// connections on each of the HTTP and HTTPS ports.
+func (options *Options) GetMaxHTTPConnections() int {
+	if options.MaxHTTPConnections <= 0 {
+		return DefaultMaxHTTPConnections
+	}
+	return options.MaxHTTPConnections
 }
 
 // URLReflection returns a reversed part of the URL payload
