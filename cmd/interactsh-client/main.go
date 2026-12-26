@@ -147,6 +147,9 @@ func main() {
 			gologger.Fatal().Msgf("Could not read config: %s\n", err)
 		}
 	}
+	if err := checkPollInterval(cliOptions.PollInterval); err != nil {
+		gologger.Fatal().Msgf("%s\n", err)
+	}
 
 	var outputFile *os.File
 	var err error
@@ -360,6 +363,15 @@ func generatePayloadURL(numberOfPayloads int, note string, client *client.Client
 		}
 	}
 	return interactshURLs
+}
+
+// checkPollInterval rejects a zero or negative -poll-interval before the
+// client registers, since polling could never start with it.
+func checkPollInterval(seconds int) error {
+	if seconds <= 0 {
+		return fmt.Errorf("poll interval must be greater than zero, got %d", seconds)
+	}
+	return nil
 }
 
 // electionHint explains which server the complaint is about when -s named more

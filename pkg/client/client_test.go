@@ -2,16 +2,17 @@ package client
 
 import (
 	"bytes"
-	"github.com/projectdiscovery/gologger"
-	"github.com/projectdiscovery/gologger/formatter"
-	"github.com/projectdiscovery/gologger/levels"
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"github.com/projectdiscovery/gologger"
+	"github.com/projectdiscovery/gologger/formatter"
+	"github.com/projectdiscovery/gologger/levels"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/projectdiscovery/interactsh/pkg/options"
 	"github.com/projectdiscovery/interactsh/pkg/types"
@@ -162,4 +163,107 @@ func TestClient_CustomLogger(t *testing.T) {
 
 		require.NoError(t, c.Close())
 	})
+}
+
+func TestStartPollingRejectsNonPositiveDuration(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/register":
+			_, _ = w.Write([]byte(`{"message":"registration successful"}`))
+		case "/deregister":
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	testServer := httptest.NewTLSServer(handler)
+	t.Cleanup(testServer.Close)
+
+	httpClient := retryablehttp.NewClient(retryablehttp.DefaultOptionsSpraying)
+	httpClient.HTTPClient = testServer.Client()
+
+	c, err := New(&Options{
+		ServerURL:           testServer.URL,
+		DisableHTTPFallback: true,
+		HTTPClient:          httpClient,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+
+	require.Error(t, c.StartPolling(0, func(*types.Interaction) {}))
+	require.Equal(t, Idle, c.State.Load())
+
+	require.Error(t, c.StartPolling(-time.Second, func(*types.Interaction) {}))
+	require.Equal(t, Idle, c.State.Load())
+}
+
+func TestStartPollingStartAndStop(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/register":
+			_, _ = w.Write([]byte(`{"message":"registration successful"}`))
+		case "/poll":
+			_, _ = w.Write([]byte(`{"data":[],"extra":[],"aes_key":""}`))
+		case "/deregister":
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	testServer := httptest.NewTLSServer(handler)
+	t.Cleanup(testServer.Close)
+
+	httpClient := retryablehttp.NewClient(retryablehttp.DefaultOptionsSpraying)
+	httpClient.HTTPClient = testServer.Client()
+
+	c, err := New(&Options{
+		ServerURL:           testServer.URL,
+		DisableHTTPFallback: true,
+		HTTPClient:          httpClient,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+
+	require.NoError(t, c.StartPolling(20*time.Millisecond, func(*types.Interaction) {}))
+	require.Equal(t, Polling, c.State.Load())
+	require.NoError(t, c.StopPolling())
+	require.Equal(t, Idle, c.State.Load())
+}
+
+func TestStartPollingRapidRestart(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/register":
+			_, _ = w.Write([]byte(`{"message":"registration successful"}`))
+		case "/poll":
+			_, _ = w.Write([]byte(`{"data":[],"extra":[],"aes_key":""}`))
+		case "/deregister":
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	testServer := httptest.NewTLSServer(handler)
+	t.Cleanup(testServer.Close)
+
+	httpClient := retryablehttp.NewClient(retryablehttp.DefaultOptionsSpraying)
+	httpClient.HTTPClient = testServer.Client()
+
+	c, err := New(&Options{
+		ServerURL:           testServer.URL,
+		DisableHTTPFallback: true,
+		HTTPClient:          httpClient,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+
+	require.NoError(t, c.StartPolling(10*time.Millisecond, func(*types.Interaction) {}))
+	require.NoError(t, c.StopPolling())
+	require.NoError(t, c.StartPolling(10*time.Millisecond, func(*types.Interaction) {}))
+	time.Sleep(30 * time.Millisecond)
+	require.NoError(t, c.StopPolling())
+	require.Equal(t, Idle, c.State.Load())
 }

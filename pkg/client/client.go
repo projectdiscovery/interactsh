@@ -496,13 +496,23 @@ func (c *Client) StartPolling(duration time.Duration, callback InteractionCallba
 	case Closed:
 		return errors.New("client is closed")
 	}
+	if duration <= 0 {
+		return errors.New("polling duration must be greater than zero")
+	}
 
 	c.State.Store(Polling)
 
 	ticker := time.NewTicker(duration)
-	c.quitChan = make(chan struct{})
+	quitChan := make(chan struct{})
+	c.quitChan = quitChan
 	go func() {
+		defer ticker.Stop()
 		for {
+			select {
+			case <-quitChan:
+				return
+			default:
+			}
 			// exit if the client is not polling
 			if c.State.Load() != Polling {
 				return
@@ -517,8 +527,7 @@ func (c *Client) StartPolling(duration time.Duration, callback InteractionCallba
 						c.logger.Error().Msgf("The correlation id was not found (probably evicted due to inactivity): %v", err)
 					}
 				}
-			case <-c.quitChan:
-				ticker.Stop()
+			case <-quitChan:
 				return
 			}
 		}
