@@ -36,11 +36,21 @@ type CorrelationData struct {
 	// AESKey is the AES encryption key in encrypted format.
 	AESKeyEncrypted string `json:"aes-key"`
 	// decrypted AES key for signing
-	AESKey      []byte               `json:"-"`
-	ReadOffsets map[string]int       `json:"-"`
+	AESKey []byte `json:"-"`
+	// ReadOffsets holds, for each consumer of a shared bucket, the sequence
+	// number of the next interaction it has not read. Positions are absolute,
+	// so dropping old interactions only advances sharedHead.
+	ReadOffsets map[string]uint64    `json:"-"`
 	LastSeen    map[string]time.Time `json:"-"`
 	// Files is metadata for files uploaded against this correlation-id.
 	// Guarded by the embedded Mutex. Not persisted: only interaction blobs
 	// are written to disk, and uploads do not survive a restart.
 	Files []UploadedFile `json:"-"`
+	// sharedSize is the number of bytes held by a shared bucket and
+	// sharedHead the sequence number of its oldest record. With disk
+	// storage, sharedSizes holds the size of each record. Guarded by the
+	// embedded Mutex.
+	sharedSize  int
+	sharedSizes []int
+	sharedHead  uint64
 }

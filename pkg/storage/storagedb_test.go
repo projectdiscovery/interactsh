@@ -257,7 +257,9 @@ func TestGetInteractionsWithIdForConsumer(t *testing.T) {
 		value := item.(*CorrelationData)
 		value.Lock()
 		require.Nil(t, value.Data)
-		require.Equal(t, 0, value.ReadOffsets["consumer-b"])
+		// positions are sequence numbers: consumer-b stays at 5, the head moves up to it
+		require.Equal(t, uint64(5), value.ReadOffsets["consumer-b"])
+		require.Equal(t, uint64(5), value.sharedHead)
 		value.Unlock()
 	})
 

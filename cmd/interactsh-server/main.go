@@ -274,6 +274,11 @@ func main() {
 			storeOptions.MaxSharedInteractions = n
 		}
 	}
+	if v := os.Getenv("INTERACTSH_MAX_SHARED_BYTES"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			storeOptions.MaxSharedBytes = n
+		}
+	}
 
 	serverOptions.Stats = &server.Metrics{}
 	storeOptions.OnRemoval = func() {
