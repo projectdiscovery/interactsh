@@ -275,6 +275,9 @@ func main() {
 				if noFilter || cliOptions.SmtpOnly {
 					fmt.Fprintf(builder, "[%s] Received SMTP interaction from %s at %s", interaction.FullId, interaction.RemoteAddress, interaction.Timestamp.Format("2006-01-02 15:04:05"))
 					if cliOptions.Verbose {
+						if interaction.SMTPTranscript != "" {
+							fmt.Fprintf(builder, "\n------------\nSMTP Commands\n------------\n\n%s", interaction.SMTPTranscript)
+						}
 						fmt.Fprintf(builder, "\n------------\nSMTP Interaction\n------------\n\n%s\n\n", interaction.RawRequest)
 					}
 					writeOutput(outputFile, builder)

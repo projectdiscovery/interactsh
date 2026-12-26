@@ -56,10 +56,9 @@ func NewSMTPServer(options *Options) (*SMTPServer, error) {
 // ListenAndServe listens on smtp and/or smtps ports for the server.
 func (h *SMTPServer) ListenAndServe(tlsConfig *tls.Config, smtpAlive, smtpsAlive chan bool) {
 	if tlsConfig != nil {
-		h.smtpAutoTLSServer.TLSConfig = tlsConfig
 		go func() {
 			smtpsAlive <- true
-			if err := h.smtpAutoTLSServer.ListenAndServeTLS(); err != nil {
+			if err := h.listenAndServe(h.smtpAutoTLSServer, tlsConfig); err != nil {
 				gologger.Error().Msgf("Could not serve smtp with tls on port %d: %s\n", h.options.SmtpAutoTLSPort, err)
 				smtpsAlive <- false
 			}
@@ -68,26 +67,44 @@ func (h *SMTPServer) ListenAndServe(tlsConfig *tls.Config, smtpAlive, smtpsAlive
 
 	smtpAlive <- true
 	go func() {
-		if err := h.smtpServer.ListenAndServe(); err != nil {
+		if err := h.listenAndServe(h.smtpServer, nil); err != nil {
 			smtpAlive <- false
 			gologger.Error().Msgf("Could not serve smtp on port %d: %s\n", h.options.SmtpPort, err)
 		}
 	}()
-	if err := h.smtpsServer.ListenAndServe(); err != nil {
+	if err := h.listenAndServe(h.smtpsServer, nil); err != nil {
 		gologger.Error().Msgf("Could not serve smtp on port %d: %s\n", h.options.SmtpsPort, err)
 		smtpsAlive <- false
 	}
 }
 
+// listenAndServe terminates TLS itself rather than through go-smtp, so the
+// transcript sees plaintext. TLSConfig stays unset on that server: go-smtp
+// would offer STARTTLS, since the wrapped connection is not a *tls.Conn.
+func (h *SMTPServer) listenAndServe(s *smtp.Server, tlsConfig *tls.Config) error {
+	l, err := net.Listen("tcp", s.Addr)
+	if err != nil {
+		return err
+	}
+	if tlsConfig != nil {
+		l = tls.NewListener(l, tlsConfig)
+	}
+	return h.serve(s, l)
+}
+
+func (h *SMTPServer) serve(s *smtp.Server, l net.Listener) error {
+	return s.Serve(transcriptListener{l})
+}
+
 // defaultHandler is kept for unit tests that exercise storage without
 // standing up a TCP listener.
 func (h *SMTPServer) defaultHandler(remoteAddr net.Addr, from string, to []string, data []byte) error {
-	return h.deliverSMTP(remoteAddr, from, to, data)
+	return h.deliverSMTP(remoteAddr, from, to, data, "")
 }
 
 // storeSMTPRecipients persists SMTP interactions for correlation ids found
 // in the recipient addresses.
-func (h *SMTPServer) storeSMTPRecipients(remoteAddr net.Addr, from, rawRequest string, recipients []string) {
+func (h *SMTPServer) storeSMTPRecipients(remoteAddr net.Addr, from, rawRequest, transcript string, recipients []string) {
 	host, _, _ := net.SplitHostPort(remoteAddr.String())
 
 	// A message is stored once per bucket, however many RCPT lines name it:
@@ -106,13 +123,14 @@ func (h *SMTPServer) storeSMTPRecipients(remoteAddr net.Addr, from, rawRequest s
 				storedDomains[domain] = struct{}{}
 				address := addr[at:]
 				h.options.storeRootTLDInteraction(&Interaction{
-					Protocol:      "smtp",
-					UniqueID:      address,
-					FullId:        address,
-					RawRequest:    rawRequest,
-					SMTPFrom:      from,
-					RemoteAddress: host,
-					Timestamp:     time.Now(),
+					Protocol:       "smtp",
+					UniqueID:       address,
+					FullId:         address,
+					RawRequest:     rawRequest,
+					SMTPTranscript: transcript,
+					SMTPFrom:       from,
+					RemoteAddress:  host,
+					Timestamp:      time.Now(),
 				}, domain)
 			}
 		}
@@ -141,9 +159,9 @@ func (h *SMTPServer) storeSMTPRecipients(remoteAddr net.Addr, from, rawRequest s
 			}
 			storedUniqueIDs[normalizedPart] = struct{}{}
 			correlationID := normalizedPart[:h.options.CorrelationIdLength]
-			raw := rawRequest
+			raw, commands := rawRequest, transcript
 			if _, ok := storedCorrelationIDs[correlationID]; ok {
-				raw = ""
+				raw, commands = "", ""
 			}
 			storedCorrelationIDs[correlationID] = struct{}{}
 			fullID := part
@@ -151,13 +169,14 @@ func (h *SMTPServer) storeSMTPRecipients(remoteAddr net.Addr, from, rawRequest s
 				fullID = strings.Join(parts[:i+1], ".")
 			}
 			h.options.storeInteraction(&Interaction{
-				Protocol:      "smtp",
-				UniqueID:      normalizedPart,
-				FullId:        fullID,
-				RawRequest:    raw,
-				SMTPFrom:      from,
-				RemoteAddress: host,
-				Timestamp:     time.Now(),
+				Protocol:       "smtp",
+				UniqueID:       normalizedPart,
+				FullId:         fullID,
+				RawRequest:     raw,
+				SMTPTranscript: commands,
+				SMTPFrom:       from,
+				RemoteAddress:  host,
+				Timestamp:      time.Now(),
 			}, correlationID)
 		}
 	}

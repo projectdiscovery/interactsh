@@ -227,6 +227,8 @@ Server: oast.pro
 <html><head></head><body>nyyyyyy9pmefcguvhvpvod800ehudb85c</body></html>
 ```
 
+For SMTP interactions, verbose mode also prints the commands the mail client sent (`EHLO`, `MAIL FROM`, `RCPT TO` and their parameters, as written, without the message body). With `-json` they are in the `smtp-transcript` field.
+
 ### Using Self-Hosted server
 
 Using the `server` flag, `interactsh-client` can be configured to connect with a self-hosted Interactsh server, this flag accepts single or multiple server separated by comma.
