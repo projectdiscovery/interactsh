@@ -496,12 +496,16 @@ func (c *Client) StartPolling(duration time.Duration, callback InteractionCallba
 	case Closed:
 		return errors.New("client is closed")
 	}
+	if duration <= 0 {
+		return errors.New("polling duration must be greater than zero")
+	}
 
 	c.State.Store(Polling)
 
 	ticker := time.NewTicker(duration)
 	c.quitChan = make(chan struct{})
 	go func() {
+		defer ticker.Stop()
 		for {
 			// exit if the client is not polling
 			if c.State.Load() != Polling {
@@ -518,7 +522,6 @@ func (c *Client) StartPolling(duration time.Duration, callback InteractionCallba
 					}
 				}
 			case <-c.quitChan:
-				ticker.Stop()
 				return
 			}
 		}
