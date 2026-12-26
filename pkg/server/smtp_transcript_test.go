@@ -50,6 +50,8 @@ func transcriptOf(t *testing.T, store *recordingStorage, uniqueID string) string
 func startTranscriptSMTP(t *testing.T, implicitTLS bool) (*recordingStorage, string) {
 	t.Helper()
 	store := &recordingStorage{Storage: newTestStorage(t)}
+	registerTestKey(t, store, "ab")
+	registerTestKey(t, store, "cd")
 	smtpSrv, err := NewSMTPServer(&Options{
 		Domains: []string{"example.com"}, ListenIP: "127.0.0.1", Storage: store,
 		CorrelationIdLength: 2, CorrelationIdNonceLength: 1, Stats: &Metrics{},
@@ -137,6 +139,8 @@ func selfSignedTLSConfig(t *testing.T) *tls.Config {
 // returns; its closing "." belongs to that message, not to the next one.
 func TestSMTPTranscriptOversizedMessageKeepsItsDot(t *testing.T) {
 	store := &recordingStorage{Storage: newTestStorage(t)}
+	registerTestKey(t, store, "ab")
+	registerTestKey(t, store, "cd")
 	smtpSrv, err := NewSMTPServer(&Options{
 		Domains: []string{"example.com"}, ListenIP: "127.0.0.1", Storage: store, MaxBodySize: 16,
 		CorrelationIdLength: 2, CorrelationIdNonceLength: 1, Stats: &Metrics{},
@@ -206,6 +210,8 @@ func TestSMTPTranscriptSkipsBodyAfterPipelinedData(t *testing.T) {
 // connection; each interaction gets only the commands of its own message.
 func TestSMTPTranscriptIsPerMessage(t *testing.T) {
 	store := &recordingStorage{Storage: newTestStorage(t)}
+	registerTestKey(t, store, "ab")
+	registerTestKey(t, store, "cd")
 	srv, err := NewSMTPServer(&Options{
 		Domains: []string{"example.com"}, Storage: store,
 		CorrelationIdLength: 2, CorrelationIdNonceLength: 1, Stats: &Metrics{},
