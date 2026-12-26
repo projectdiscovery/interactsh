@@ -120,6 +120,74 @@ func TestSMTPInteractionNotStored_UnregisteredPreamble(t *testing.T) {
 	require.Empty(t, interactions, "recipients that do not target a registered preamble must not be stored under another id")
 }
 
+// A message is encoded and stored once per unique id in its recipients, for
+// at most maxRequestInteractions unique ids, and never for labels whose
+// correlation id belongs to no session.
+func TestSMTPMessageStoredOncePerUniqueID(t *testing.T) {
+	// 32 distinct unregistered correlation ids, then the registered one
+	unregistered := make([]string, 0, len(xidAlphabet)+1)
+	for i := 0; i < len(xidAlphabet); i++ {
+		unregistered = append(unregistered, "ab"+string(xidAlphabet[i])+"yyy")
+	}
+	unregistered = append(unregistered, "d82yyy")
+
+	cases := []struct {
+		name         string
+		recipients   []string
+		expectStored int
+	}{
+		{name: "unregistered labels", recipients: []string{"victim@" + strings.Join(unregistered, ".") + ".example.com"}, expectStored: 1},
+		{name: "more unique ids than the cap", recipients: []string{"victim@" + strings.Join(testUniqueIDs("d82y", 40), ".") + ".example.com"}, expectStored: maxRequestInteractions},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &countingStorage{Storage: newTestStorage(t)}
+			registerTestKey(t, store, "d82")
+
+			srv := &SMTPServer{options: &Options{
+				Domains:                  []string{"example.com"},
+				ListenIP:                 "127.0.0.1",
+				Storage:                  store,
+				CorrelationIdLength:      3,
+				CorrelationIdNonceLength: 3,
+				Stats:                    &Metrics{},
+			}}
+			remote := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 12345}
+			require.NoError(t, srv.defaultHandler(remote, "attacker@example.org", tc.recipients, []byte("DATA")))
+
+			interactions, _, err := store.GetInteractions("d82", "secret")
+			require.NoError(t, err)
+			require.Len(t, interactions, tc.expectStored)
+			require.EqualValues(t, tc.expectStored, store.added.Load(), "interactions encoded for ids that are not stored")
+		})
+	}
+}
+
+// A message costs at most maxRequestLookups correlation id lookups, however
+// many id-shaped labels its recipients carry: every label is a whole token.
+func TestSMTPMessageLookupsBounded(t *testing.T) {
+	store := &countingStorage{Storage: newTestStorage(t)}
+	registerTestKey(t, store, "d82")
+
+	labels := append([]string{"d82yyy"}, testIDShapedTokens(testIDShapedText(6*300), 6)...)
+	srv := &SMTPServer{options: &Options{
+		Domains:                  []string{"example.com"},
+		ListenIP:                 "127.0.0.1",
+		Storage:                  store,
+		CorrelationIdLength:      3,
+		CorrelationIdNonceLength: 3,
+		Stats:                    &Metrics{},
+	}}
+	remote := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 12345}
+	recipients := []string{"victim@" + strings.Join(labels, ".") + ".example.com"}
+	require.NoError(t, srv.defaultHandler(remote, "attacker@example.org", recipients, []byte("DATA")))
+
+	interactions, _, err := store.GetInteractions("d82", "secret")
+	require.NoError(t, err)
+	require.Len(t, interactions, 1)
+	require.EqualValues(t, maxRequestLookups+1, store.calls(), "storage calls")
+}
+
 func defaultRecipient(preamble, parent string) string {
 	return "victim@" + preamble + "." + parent
 }

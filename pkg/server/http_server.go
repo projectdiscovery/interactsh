@@ -246,22 +246,30 @@ func (h *HTTPServer) logger(handler http.Handler) http.HandlerFunc {
 			}
 		}
 
+		matches := newRequestInteractions()
 		if h.options.ScanEverywhere {
 			chunks := stringsutil.SplitAny(reqString, ".\n\t\"'")
 			for _, chunk := range chunks {
-				for part := range stringsutil.SlideWithLength(chunk, h.options.GetIdLength()) {
+				for part, wholeToken := range matches.windows(chunk, h.options.GetIdLength()) {
 					normalizedPart := strings.ToLower(part)
-					if h.options.isCorrelationID(normalizedPart) {
+					if h.options.isCorrelationID(normalizedPart) && matches.accept(h.options, normalizedPart, wholeToken) {
 						h.handleInteraction(r, normalizedPart, part, reqString, respString, host)
 					}
 				}
 			}
 		} else {
+			requestHost := r.Host
+			if hostOnly, _, err := net.SplitHostPort(r.Host); err == nil {
+				requestHost = hostOnly
+			}
+			if len(strings.TrimSuffix(requestHost, ".")) > maxHostLength {
+				return
+			}
 			parts := strings.Split(r.Host, ".")
 			for i, part := range parts {
-				for partChunk := range stringsutil.SlideWithLength(part, h.options.GetIdLength()) {
+				for partChunk, wholeToken := range matches.windows(part, h.options.GetIdLength()) {
 					normalizedPartChunk := strings.ToLower(partChunk)
-					if h.options.isCorrelationID(normalizedPartChunk) {
+					if h.options.isCorrelationID(normalizedPartChunk) && matches.accept(h.options, normalizedPartChunk, wholeToken) {
 						fullID := part
 						if i+1 <= len(parts) {
 							fullID = strings.Join(parts[:i+1], ".")
@@ -509,11 +517,16 @@ func writeResponseFromDynamicRequest(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
+// maxControlBodySize bounds the JSON body of a register or deregister request.
+// A request with an 8192-bit key is under 4 KiB.
+const maxControlBodySize = 64 << 10
+
 type RegisterRequest = types.RegisterRequest
 
 // registerHandler is a handler for client register requests
 func (h *HTTPServer) registerHandler(w http.ResponseWriter, req *http.Request) {
 	r := &RegisterRequest{}
+	req.Body = http.MaxBytesReader(w, req.Body, maxControlBodySize)
 	if err := json.NewDecoder(req.Body).Decode(r); err != nil {
 		gologger.Warning().Msgf("Could not decode json body: %s\n", err)
 		jsonError(w, fmt.Sprintf("could not decode json body: %s", err), http.StatusBadRequest)
@@ -555,6 +568,7 @@ type DeregisterRequest = types.DeregisterRequest
 // deregisterHandler is a handler for client deregister requests
 func (h *HTTPServer) deregisterHandler(w http.ResponseWriter, req *http.Request) {
 	r := &DeregisterRequest{}
+	req.Body = http.MaxBytesReader(w, req.Body, maxControlBodySize)
 	if err := json.NewDecoder(req.Body).Decode(r); err != nil {
 		gologger.Warning().Msgf("Could not decode json body: %s\n", err)
 		jsonError(w, fmt.Sprintf("could not decode json body: %s", err), http.StatusBadRequest)

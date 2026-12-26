@@ -58,6 +58,9 @@ func New(options *Options) (*StorageDB, error) {
 	if options.MaxSharedInteractions <= 0 {
 		options.MaxSharedInteractions = defaultMaxSharedInteractions
 	}
+	if options.MaxSessionSize <= 0 {
+		options.MaxSessionSize = defaultMaxSessionSize
+	}
 	storageDB := &StorageDB{Options: options, registered: map[string]*registeredEntry{}, pendingReReg: map[string]*CorrelationData{}, publishing: map[string]struct{}{}}
 	cacheOptions := []cache.Option{
 		cache.WithMaximumSize(options.MaxSize),
@@ -297,14 +300,23 @@ func (s *StorageDB) AddInteraction(correlationID string, data []byte) error {
 		}
 
 		value.Lock()
+		defer value.Unlock()
+		if value.dataSize > 0 && value.dataSize+len(data) > s.Options.MaxSessionSize {
+			return ErrSessionBufferFull
+		}
 		existingData, _ := s.db.Get([]byte(correlationID), nil)
-		_ = s.db.Put([]byte(correlationID), AppendMany("\n", existingData, []byte(ct)), nil)
-		value.Unlock()
+		if err := s.db.Put([]byte(correlationID), AppendMany("\n", existingData, []byte(ct)), nil); err != nil {
+			return errors.Wrap(err, "could not store event data")
+		}
 	} else {
 		value.Lock()
+		defer value.Unlock()
+		if value.dataSize > 0 && value.dataSize+len(data) > s.Options.MaxSessionSize {
+			return ErrSessionBufferFull
+		}
 		value.Data = append(value.Data, string(data))
-		value.Unlock()
 	}
+	value.dataSize += len(data)
 
 	return nil
 }
@@ -631,15 +643,15 @@ func (s *StorageDB) ListUploads(correlationID string) ([]UploadedFile, bool) {
 	return files, true
 }
 
-// GetCacheItem returns an item as is
+// GetCacheItem returns an item as is, or ErrCorrelationIdNotFound on a miss.
 func (s *StorageDB) GetCacheItem(token string) (*CorrelationData, error) {
 	item, ok := s.cache.GetIfPresent(token)
 	if !ok {
-		return nil, errors.New("cache item not found")
+		return nil, ErrCorrelationIdNotFound
 	}
 	value, ok := item.(*CorrelationData)
 	if !ok {
-		return nil, errors.New("cache item not found")
+		return nil, ErrCorrelationIdNotFound
 	}
 	return value, nil
 }
@@ -648,6 +660,7 @@ func (s *StorageDB) getInteractions(correlationData *CorrelationData, id string)
 	correlationData.Lock()
 	defer correlationData.Unlock()
 
+	correlationData.dataSize = 0
 	switch {
 	case s.Options.UseDisk():
 		data, err := s.db.Get([]byte(id), nil)

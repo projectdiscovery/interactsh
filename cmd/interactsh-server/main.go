@@ -81,6 +81,7 @@ func main() {
 		flagSet.BoolVarP(&cliOptions.NoVersionHeader, "disable-version", "dv", false, "disable publishing interactsh version in response header"),
 		flagSet.SizeVarP(&cliOptions.MaxBodySize, "max-body-size", "mbs", "1mb", "maximum size of an http request body or smtp message kept in an interaction (the rest is dropped)"),
 		flagSet.IntVarP(&cliOptions.MaxHTTPConnections, "max-http-connections", "mhc", server.DefaultMaxHTTPConnections, "maximum number of simultaneous connections on each of the http and https ports"),
+		flagSet.SizeVarP(&cliOptions.MaxSessionSize, "max-session-size", "mss", "32mb", "maximum size of interactions buffered for a correlation id between polls (not applied with -redis-url)"),
 	)
 
 	flagSet.CreateGroup("update", "Update",
@@ -270,6 +271,7 @@ func main() {
 		}
 		storeOptions.DbPath = cliOptions.DiskStoragePath
 	}
+	storeOptions.MaxSessionSize = int(cliOptions.MaxSessionSize)
 	if v := os.Getenv("INTERACTSH_MAX_SHARED_INTERACTIONS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			storeOptions.MaxSharedInteractions = n

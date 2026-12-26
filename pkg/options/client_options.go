@@ -14,6 +14,7 @@ type CLIClientOptions struct {
 	Version                  bool
 	ServerURL                string
 	NumberOfPayloads         int
+	Note                     string
 	Output                   string
 	JSON                     bool
 	StorePayload             bool
