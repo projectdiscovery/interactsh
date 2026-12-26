@@ -231,3 +231,39 @@ func TestStartPollingStartAndStop(t *testing.T) {
 	require.NoError(t, c.StopPolling())
 	require.Equal(t, Idle, c.State.Load())
 }
+
+func TestStartPollingRapidRestart(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/register":
+			_, _ = w.Write([]byte(`{"message":"registration successful"}`))
+		case "/poll":
+			_, _ = w.Write([]byte(`{"data":[],"extra":[],"aes_key":""}`))
+		case "/deregister":
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	testServer := httptest.NewTLSServer(handler)
+	t.Cleanup(testServer.Close)
+
+	httpClient := retryablehttp.NewClient(retryablehttp.DefaultOptionsSpraying)
+	httpClient.HTTPClient = testServer.Client()
+
+	c, err := New(&Options{
+		ServerURL:           testServer.URL,
+		DisableHTTPFallback: true,
+		HTTPClient:          httpClient,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+
+	require.NoError(t, c.StartPolling(10*time.Millisecond, func(*types.Interaction) {}))
+	require.NoError(t, c.StopPolling())
+	require.NoError(t, c.StartPolling(10*time.Millisecond, func(*types.Interaction) {}))
+	time.Sleep(30 * time.Millisecond)
+	require.NoError(t, c.StopPolling())
+	require.Equal(t, Idle, c.State.Load())
+}
