@@ -23,6 +23,19 @@ type LDAPServer struct {
 	tlsConfig  *tls.Config
 }
 
+const (
+	// ldapMaxMessageSize limits the length of one LDAP message. Callbacks are
+	// a bind and a search of a few hundred bytes. The library default of
+	// 4 MiB lets one search carry a filter of over a million and/or children,
+	// and handleSearch records the filter as a string that takes time and
+	// memory quadratic in that number to build.
+	ldapMaxMessageSize = 16 << 10
+	// ldapTimeout closes a connection that sends nothing for this long.
+	// ldapserver re-arms the read and write deadlines before it reads each
+	// message, so a write only times out once the server stops reading.
+	ldapTimeout = time.Minute
+)
+
 // NewLDAPServer returns a new LDAP server.
 func NewLDAPServer(options *Options, withLogger bool) (*LDAPServer, error) {
 	ldapserver := &LDAPServer{options: options, WithLogger: withLogger}
@@ -45,6 +58,9 @@ func NewLDAPServer(options *Options, withLogger bool) (*LDAPServer, error) {
 	routes.Search(ldapserver.handleSearch)
 
 	server := ldap.NewServer()
+	server.MaxMessageSize = ldapMaxMessageSize
+	server.ReadTimeout = ldapTimeout
+	server.WriteTimeout = ldapTimeout
 	err := server.Handle(routes)
 	if err != nil {
 		return nil, err
@@ -118,7 +134,8 @@ func (ldapServer *LDAPServer) handleSearch(w ldap.ResponseWriter, m *ldap.Messag
 }
 
 // maxLDAPSearchInteractions bounds the interactions one search request can
-// record, since the base DN can be up to 1 MiB and every match serializes it.
+// record, since the base DN can fill a whole message (ldapMaxMessageSize)
+// and every match serializes it.
 const maxLDAPSearchInteractions = 16
 
 // handleSearchInteractions records an interaction for each distinct
