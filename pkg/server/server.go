@@ -90,8 +90,9 @@ type Options struct {
 	HeaderServer string
 	// DefaultHTTPResponseFile is a file to serve for all HTTP requests (takes priority over other options)
 	DefaultHTTPResponseFile string
-	// MaxBodySize is the maximum size in bytes of an HTTP request body or an
-	// SMTP message kept in an interaction. Zero means DefaultMaxBodySize.
+	// MaxBodySize is the maximum size in bytes of an HTTP request or response
+	// body or an SMTP message kept in an interaction. Zero means
+	// DefaultMaxBodySize.
 	MaxBodySize int64
 
 	// Ftp indicates the FTP server is enabled, so uploaded files are also
