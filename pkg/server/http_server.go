@@ -196,22 +196,30 @@ func (h *HTTPServer) logger(handler http.Handler) http.HandlerFunc {
 			}
 		}
 
+		matches := newRequestInteractions()
 		if h.options.ScanEverywhere {
 			chunks := stringsutil.SplitAny(reqString, ".\n\t\"'")
 			for _, chunk := range chunks {
-				for part := range stringsutil.SlideWithLength(chunk, h.options.GetIdLength()) {
+				for part, wholeToken := range matches.windows(chunk, h.options.GetIdLength()) {
 					normalizedPart := strings.ToLower(part)
-					if h.options.isCorrelationID(normalizedPart) {
+					if h.options.isCorrelationID(normalizedPart) && matches.accept(h.options, normalizedPart, wholeToken) {
 						h.handleInteraction(r, normalizedPart, part, reqString, respString, host)
 					}
 				}
 			}
 		} else {
+			requestHost := r.Host
+			if hostOnly, _, err := net.SplitHostPort(r.Host); err == nil {
+				requestHost = hostOnly
+			}
+			if len(strings.TrimSuffix(requestHost, ".")) > maxHostLength {
+				return
+			}
 			parts := strings.Split(r.Host, ".")
 			for i, part := range parts {
-				for partChunk := range stringsutil.SlideWithLength(part, h.options.GetIdLength()) {
+				for partChunk, wholeToken := range matches.windows(part, h.options.GetIdLength()) {
 					normalizedPartChunk := strings.ToLower(partChunk)
-					if h.options.isCorrelationID(normalizedPartChunk) {
+					if h.options.isCorrelationID(normalizedPartChunk) && matches.accept(h.options, normalizedPartChunk, wholeToken) {
 						fullID := part
 						if i+1 <= len(parts) {
 							fullID = strings.Join(parts[:i+1], ".")
