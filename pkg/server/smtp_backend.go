@@ -19,19 +19,22 @@ type interactshBackend struct {
 }
 
 func (b *interactshBackend) NewSession(c *smtp.Conn) (smtp.Session, error) {
+	transcript, _ := c.Conn().(*transcriptConn)
 	return &interactshSession{
-		srv:    b.srv,
-		remote: c.Conn().RemoteAddr(),
+		srv:        b.srv,
+		remote:     c.Conn().RemoteAddr(),
+		transcript: transcript,
 	}, nil
 }
 
 // interactshSession accepts all mail and auth, then forwards message bodies
 // to the existing interaction storage path.
 type interactshSession struct {
-	srv    *SMTPServer
-	remote net.Addr
-	from   string
-	to     []string
+	srv        *SMTPServer
+	remote     net.Addr
+	transcript *transcriptConn
+	from       string
+	to         []string
 }
 
 func (s *interactshSession) AuthMechanisms() []string {
@@ -68,7 +71,14 @@ func (s *interactshSession) Data(r io.Reader) error {
 	if err != nil {
 		return err
 	}
-	return s.srv.deliverSMTP(s.remote, s.from, s.to, body)
+	var transcript string
+	if s.transcript != nil {
+		// Read the rest of an oversized message first: its closing "." is
+		// part of this message's commands, not the next one's.
+		_, _ = io.Copy(io.Discard, r)
+		transcript = s.transcript.takeTranscript()
+	}
+	return s.srv.deliverSMTP(s.remote, s.from, s.to, body, transcript)
 }
 
 func (s *interactshSession) Reset() {
@@ -98,7 +108,7 @@ func (a *acceptLoginServer) Next(response []byte) (challenge []byte, done bool, 
 	}
 }
 
-func (h *SMTPServer) deliverSMTP(remoteAddr net.Addr, from string, to []string, body []byte) error {
+func (h *SMTPServer) deliverSMTP(remoteAddr net.Addr, from string, to []string, body []byte, transcript string) error {
 	atomic.AddUint64(&h.options.Stats.Smtp, 1)
 
 	buf := bytes.NewBuffer(makeSMTPHeaders(remoteAddr, h.options.Domains[0], to))
@@ -106,7 +116,7 @@ func (h *SMTPServer) deliverSMTP(remoteAddr net.Addr, from string, to []string, 
 	dataString := buf.String()
 
 	gologger.Debug().Msgf("New SMTP request: %s %s %v %s\n", remoteAddr, from, to, dataString)
-	h.storeSMTPRecipients(remoteAddr, from, dataString, to)
+	h.storeSMTPRecipients(remoteAddr, from, dataString, transcript, to)
 	return nil
 }
 
