@@ -21,9 +21,11 @@ type interactshBackend struct {
 }
 
 func (b *interactshBackend) NewSession(c *smtp.Conn) (smtp.Session, error) {
+	transcript, _ := c.Conn().(*transcriptConn)
 	return &interactshSession{
-		srv:    b.srv,
-		remote: c.Conn().RemoteAddr(),
+		srv:        b.srv,
+		remote:     c.Conn().RemoteAddr(),
+		transcript: transcript,
 	}, nil
 }
 
@@ -42,8 +44,9 @@ var errAbandonedTransaction = errors.New("a transaction was abandoned on this co
 // before its message was read to the end, the session accepts no further
 // MAIL. mu guards the fields below, which Data reads from that goroutine.
 type interactshSession struct {
-	srv    *SMTPServer
-	remote net.Addr
+	srv        *SMTPServer
+	remote     net.Addr
+	transcript *transcriptConn
 
 	mu        sync.Mutex
 	from      string
@@ -99,11 +102,18 @@ func (s *interactshSession) Data(r io.Reader) error {
 	s.mu.Lock()
 	from, to := s.from, s.to
 	s.mu.Unlock()
-	if err := s.srv.deliverSMTP(s.remote, from, to, body); err != nil {
+	// Read the rest of an oversized message first: its closing "." is part of
+	// this message's commands, not the next one's.
+	_, drainErr := io.Copy(io.Discard, r)
+	var transcript string
+	if s.transcript != nil {
+		transcript = s.transcript.takeTranscript()
+	}
+	if err := s.srv.deliverSMTP(s.remote, from, to, body, transcript); err != nil {
 		return err
 	}
-	if _, err := io.Copy(io.Discard, r); err != nil {
-		return err
+	if drainErr != nil {
+		return drainErr
 	}
 	s.mu.Lock()
 	s.complete = true
@@ -144,7 +154,7 @@ func (a *acceptLoginServer) Next(response []byte) (challenge []byte, done bool, 
 	}
 }
 
-func (h *SMTPServer) deliverSMTP(remoteAddr net.Addr, from string, to []string, body []byte) error {
+func (h *SMTPServer) deliverSMTP(remoteAddr net.Addr, from string, to []string, body []byte, transcript string) error {
 	atomic.AddUint64(&h.options.Stats.Smtp, 1)
 
 	buf := bytes.NewBuffer(makeSMTPHeaders(remoteAddr, h.options.Domains[0], to))
@@ -152,7 +162,7 @@ func (h *SMTPServer) deliverSMTP(remoteAddr net.Addr, from string, to []string, 
 	dataString := buf.String()
 
 	gologger.Debug().Msgf("New SMTP request: %s %s %v %s\n", remoteAddr, from, to, dataString)
-	h.storeSMTPRecipients(remoteAddr, from, dataString, to)
+	h.storeSMTPRecipients(remoteAddr, from, dataString, transcript, to)
 	return nil
 }
 

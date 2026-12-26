@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -54,6 +56,8 @@ const (
 // Client is a client for communicating with interactsh server instance.
 type Client struct {
 	busy                     sync.RWMutex
+	notesMu                  sync.RWMutex
+	notes                    map[string]string
 	State                    atomic.Value
 	correlationID            string
 	secretKey                string
@@ -63,6 +67,8 @@ type Client struct {
 	pubKey                   *rsa.PublicKey
 	quitChan                 chan struct{}
 	quitKeepAliveChan        chan struct{}
+	quitKeepAliveOnce        sync.Once
+	keepAlive                sync.WaitGroup
 	disableHTTPFallback      bool
 	token                    string
 	correlationIdLength      int
@@ -94,7 +100,9 @@ type Options struct {
 	CorrelationIdLength int
 	// CorrelationIdNonceLengthLength of the nonce
 	CorrelationIdNonceLength int
-	// HTTPClient use a custom http client
+	// HTTPClient use a custom http client. With INTERACTSH_TLS_VERIFY=true its
+	// custom TLS dialers (DialTLSContext, DialTLS) are removed, so trust roots
+	// and client certificates must be set in TLSClientConfig.
 	HTTPClient *retryablehttp.Client
 	// SessionInfo to resume an existing session
 	SessionInfo *options.SessionInfo
@@ -111,6 +119,28 @@ var DefaultOptions = &Options{
 	CorrelationIdNonceLength: settings.CorrelationIdNonceLengthDefault,
 	Logger:                   gologger.DefaultLogger,
 }
+
+// verifyTLS returns a copy of t that verifies the server certificate. A custom
+// TLS dialer, such as the fastdialer one of retryablehttp, ignores
+// TLSClientConfig, so it is dropped: the copy dials with DialContext and does
+// the TLS handshake itself. The copy has its own connection pool, so no
+// connection from the old, unverified TLS setup is reused.
+func verifyTLS(t *http.Transport) (*http.Transport, error) {
+	if (t.DialTLSContext != nil || t.DialTLS != nil) && t.DialContext == nil && t.Dial == nil { //nolint:staticcheck // DialTLS and Dial are deprecated but still used
+		return nil, errors.New("tls enforced - transport has a custom TLS dialer only")
+	}
+	verifying := t.Clone()
+	verifying.DialTLSContext = nil
+	verifying.DialTLS = nil //nolint:staticcheck // DialTLS is deprecated but still used
+	if verifying.TLSClientConfig != nil {
+		verifying.TLSClientConfig.InsecureSkipVerify = false
+	}
+	return verifying, nil
+}
+
+// verifyDrainTimeout bounds how long New reads the body of the TLS
+// verification response before it gives up on reusing that connection
+var verifyDrainTimeout = 5 * time.Second
 
 // New creates a new client instance based on provided options
 func New(options *Options) (*Client, error) {
@@ -140,12 +170,36 @@ func New(options *Options) (*Client, error) {
 	}
 
 	// INTERACTSH_TLS_VERIFY enforces TLS (cleartext is a fatal error)
-	if os.Getenv("INTERACTSH_TLS_VERIFY") == "true" {
-		t, ok := httpclient.HTTPClient.Transport.(*http.Transport)
-		if !ok {
-			return nil, errors.New("could not get http transport")
+	tlsVerify := os.Getenv("INTERACTSH_TLS_VERIFY") == "true"
+	if tlsVerify {
+		var primaryTLS *tls.Config
+		for i, c := range []*http.Client{httpclient.HTTPClient, httpclient.HTTPClient2} {
+			if c == nil {
+				continue
+			}
+			t, ok := c.Transport.(*http.Transport)
+			if !ok {
+				return nil, errors.New("could not get http transport")
+			}
+			verifying, err := verifyTLS(t)
+			if err != nil {
+				return nil, err
+			}
+			// the fallback client trusts the same roots as the primary one
+			if i == 0 {
+				primaryTLS = verifying.TLSClientConfig
+			} else if primaryTLS != nil {
+				// copy only the trust material: the fallback keeps its own ALPN settings
+				if verifying.TLSClientConfig == nil {
+					verifying.TLSClientConfig = &tls.Config{}
+				}
+				verifying.TLSClientConfig.RootCAs = primaryTLS.RootCAs
+				verifying.TLSClientConfig.ServerName = primaryTLS.ServerName
+				verifying.TLSClientConfig.Certificates = primaryTLS.Certificates
+				verifying.TLSClientConfig.GetClientCertificate = primaryTLS.GetClientCertificate
+			}
+			c.Transport = verifying
 		}
-		t.TLSClientConfig.InsecureSkipVerify = false
 		if stringsutil.HasPrefixI(options.ServerURL, "http://") {
 			return nil, errors.New("tls enforced - invalid URL with cleartext http")
 		}
@@ -153,9 +207,26 @@ func New(options *Options) (*Client, error) {
 		if !stringsutil.HasPrefixAnyI(interactshServerURL, "https://") {
 			interactshServerURL = fmt.Sprintf("https://%s", interactshServerURL)
 		}
-		if _, err := httpclient.HTTPClient.Get(interactshServerURL); err != nil {
+		verifyCtx, cancelVerify := context.WithCancel(context.Background())
+		verifyReq, err := http.NewRequestWithContext(verifyCtx, http.MethodGet, interactshServerURL, nil)
+		if err != nil {
+			cancelVerify()
 			return nil, errkit.Wrap(err, "certificate verification failed")
 		}
+		resp, err := httpclient.HTTPClient.Do(verifyReq)
+		if err != nil {
+			cancelVerify()
+			return nil, errkit.Wrap(err, "certificate verification failed")
+		}
+		// only the handshake matters: drain and close the body so the
+		// connection goes back to the pool instead of staying open. A body
+		// over 64 KiB, or one that stalls, is cut off and its connection
+		// closed rather than reused, so New never blocks on it
+		stopDrain := time.AfterFunc(verifyDrainTimeout, cancelVerify)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+		stopDrain.Stop()
+		_ = resp.Body.Close()
+		cancelVerify()
 	}
 
 	var correlationID, secretKey, token string
@@ -193,17 +264,24 @@ func New(options *Options) (*Client, error) {
 		correlationID:            correlationID,
 		httpClient:               httpclient,
 		token:                    token,
-		disableHTTPFallback:      options.DisableHTTPFallback,
+		disableHTTPFallback:      options.DisableHTTPFallback || tlsVerify,
 		correlationIdLength:      options.CorrelationIdLength,
 		CorrelationIdNonceLength: options.CorrelationIdNonceLength,
 		logger:                   logger,
 	}
 
 	if options.SessionInfo != nil {
-		privKey, err := x509.ParsePKCS1PrivateKey([]byte(options.SessionInfo.PrivateKey))
-		if err == nil {
-			client.privKey = privKey
+		if tlsVerify {
+			if serverURL, err := parseServerURL(options.SessionInfo.ServerURL); err != nil || !strings.EqualFold(serverURL.Scheme, "https") || serverURL.Host == "" {
+				return nil, errors.New("tls enforced - session server URL is not https")
+			}
 		}
+		client.notes = maps.Clone(options.SessionInfo.Notes)
+		privKey, err := x509.ParsePKCS1PrivateKey([]byte(options.SessionInfo.PrivateKey))
+		if err != nil {
+			return nil, errkit.Wrap(err, "failed to parse private key")
+		}
+		client.privKey = privKey
 		pubKey, err := decodePublicKey(options.SessionInfo.PublicKey)
 		if err != nil {
 			return nil, errkit.Wrap(err, "failed to decode public key")
@@ -236,7 +314,9 @@ func New(options *Options) (*Client, error) {
 	client.quitKeepAliveChan = make(chan struct{})
 	if options.KeepAliveInterval > 0 {
 		ticker := time.NewTicker(options.KeepAliveInterval)
+		client.keepAlive.Add(1)
 		go func() {
+			defer client.keepAlive.Done()
 			for {
 				// exit if the client is closed
 				if client.State.Load() == Closed {
@@ -244,6 +324,13 @@ func New(options *Options) (*Client, error) {
 				}
 				select {
 				case <-ticker.C:
+					// Close may have been called at the same moment as the tick
+					select {
+					case <-client.quitKeepAliveChan:
+						ticker.Stop()
+						return
+					default:
+					}
 					// todo: internal logic needs a complete redesign
 					pubKeyData, err := encodePublicKey(client.pubKey)
 					if err != nil {
@@ -419,13 +506,23 @@ func (c *Client) StartPolling(duration time.Duration, callback InteractionCallba
 	case Closed:
 		return errors.New("client is closed")
 	}
+	if duration <= 0 {
+		return errors.New("polling duration must be greater than zero")
+	}
 
 	c.State.Store(Polling)
 
 	ticker := time.NewTicker(duration)
-	c.quitChan = make(chan struct{})
+	quitChan := make(chan struct{})
+	c.quitChan = quitChan
 	go func() {
+		defer ticker.Stop()
 		for {
+			select {
+			case <-quitChan:
+				return
+			default:
+			}
 			// exit if the client is not polling
 			if c.State.Load() != Polling {
 				return
@@ -440,8 +537,7 @@ func (c *Client) StartPolling(duration time.Duration, callback InteractionCallba
 						c.logger.Error().Msgf("The correlation id was not found (probably evicted due to inactivity): %v", err)
 					}
 				}
-			case <-c.quitChan:
-				ticker.Stop()
+			case <-quitChan:
 				return
 			}
 		}
@@ -454,6 +550,7 @@ func (c *Client) StartPolling(duration time.Duration, callback InteractionCallba
 func (c *Client) getInteractions(callback InteractionCallback) error {
 	c.busy.RLock()
 	defer c.busy.RUnlock()
+	callback = c.withNotes(callback)
 
 	builder := &strings.Builder{}
 	builder.WriteString(c.serverURL.String())
@@ -595,7 +692,11 @@ func (c *Client) Close() error {
 		return errors.New("client is already closed")
 	}
 
-	close(c.quitKeepAliveChan)
+	// a failed deregister can be retried, so the channel is closed only once
+	c.quitKeepAliveOnce.Do(func() { close(c.quitKeepAliveChan) })
+	// a renewal that the server handles after the deregister request would
+	// register the session again; one that timed out here may still do so
+	c.keepAlive.Wait()
 
 	register := types.DeregisterRequest{
 		CorrelationID: c.correlationID,
@@ -689,7 +790,9 @@ func (c *Client) performRegistration(serverURL string, payload []byte) error {
 		c.capabilities.Store(response.Capabilities)
 	}
 
-	c.State.Store(Idle)
+	// only a client that has no state yet starts idle; a later re-registration
+	// (keep-alive) must not undo Polling or Closed
+	c.State.CompareAndSwap(nil, Idle)
 
 	return nil
 }
@@ -726,6 +829,28 @@ func (c *Client) URL() string {
 	builder.WriteString(c.serverURL.Host)
 	URL := builder.String()
 	return URL
+}
+
+// SetNote attaches a note to a payload returned by URL. Interactions with that
+// payload carry it in Interaction.Note, and SaveSessionTo keeps it, because a
+// payload can be triggered days after it was generated.
+func (c *Client) SetNote(payload, note string) {
+	id, _, _ := strings.Cut(payload, ".")
+	c.notesMu.Lock()
+	defer c.notesMu.Unlock()
+	if c.notes == nil {
+		c.notes = make(map[string]string)
+	}
+	c.notes[id] = note
+}
+
+func (c *Client) withNotes(callback InteractionCallback) InteractionCallback {
+	return func(interaction *types.Interaction) {
+		c.notesMu.RLock()
+		interaction.Note = c.notes[interaction.UniqueID]
+		c.notesMu.RUnlock()
+		callback(interaction)
+	}
 }
 
 // decryptMessage decrypts an AES-256-RSA-OAEP encrypted message to string
@@ -780,11 +905,14 @@ func (c *Client) SaveSessionTo(filename string) error {
 		SecretKey:     c.secretKey,
 		PublicKey:     publicKeyData,
 	}
+	c.notesMu.RLock()
+	sessionInfo.Notes = maps.Clone(c.notes)
+	c.notesMu.RUnlock()
 	data, err := yaml.Marshal(sessionInfo)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filename, data, os.ModePerm)
+	return os.WriteFile(filename, data, 0o600)
 }
 
 // newAnonymousCorrelationID returns an xid-formatted correlation id that

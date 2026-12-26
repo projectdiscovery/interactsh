@@ -10,6 +10,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestCheckPollInterval(t *testing.T) {
+	require.Error(t, checkPollInterval(0))
+	require.Error(t, checkPollInterval(-1))
+	require.NoError(t, checkPollInterval(1))
+	require.NoError(t, checkPollInterval(5))
+}
+
 func TestElectionHint(t *testing.T) {
 	t.Run("stays silent for a single server", func(t *testing.T) {
 		// Nothing to disambiguate: the message already names the only server.

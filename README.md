@@ -66,6 +66,7 @@ CONFIG:
    -config string                           flag configuration file (default "$HOME/.config/interactsh-client/config.yaml")
    -auth                                    configure projectdiscovery cloud (pdcp) api key (default true)
    -n, -number int                          number of interactsh payload to generate (default 1)
+   -note string                             note to attach to the generated payloads, shown with their interactions
    -t, -token string                        authentication token to connect protected interactsh server
    -pi, -poll-interval int                  poll interval in seconds to pull interaction data (default 5)
    -nf, -no-http-fallback                   disable http fallback registration
@@ -174,6 +175,16 @@ $ interactsh-client -sf interact.session
 [c23b2la0kl1krjcrdj10cndmnioyyyyyn] Received SMTP interaction from 32.85.166.50 at 2021-26-26 12:26
 ```
 
+### Payload Notes
+
+`-note` attaches a note to the generated payloads, so an interaction that arrives late (blind XSS, log4j) still says what it came from. The note prefixes each interaction line and is the `note` field in `-json` output. With `-sf`, it is kept in the session file and shown after a resume. Pipe the output to [notify](#using-with-notify) to get alerts that include it.
+
+```console
+$ interactsh-client -n 2 -note "blind xss, support form" -sf interact.session
+
+[blind xss, support form] [c23b2la0kl1krjcrdj10cndmnioyyyyyn] Received HTTP interaction from 43.22.22.50 at 2021-26-26 12:26
+```
+
 ### Verbose Mode
 
 
@@ -215,6 +226,8 @@ Server: oast.pro
 
 <html><head></head><body>nyyyyyy9pmefcguvhvpvod800ehudb85c</body></html>
 ```
+
+For SMTP interactions, verbose mode also prints the commands the mail client sent (`EHLO`, `MAIL FROM`, `RCPT TO` and their parameters, as written, without the message body). With `-json` they are in the `smtp-transcript` field.
 
 ### Using Self-Hosted server
 
@@ -389,6 +402,8 @@ CONFIG:
    -csh, -server-header string          custom value of Server header in response
    -dv, -disable-version                disable publishing interactsh version in response header
    -mbs, -max-body-size value           maximum size of an http request body or smtp message kept in an interaction (the rest is dropped) (default 1mb)
+   -mhc, -max-http-connections int      maximum number of simultaneous connections on each of the http and https ports (default 10000)
+   -mss, -max-session-size value        maximum size of interactions buffered for a correlation id between polls (not applied with -redis-url) (default 32mb)
 
 UPDATE:
    -up, -update                 update interactsh-server to latest version
@@ -826,7 +841,7 @@ The following query parameter names are supported - `body`, `header`, `status` a
 - **body** (response body)
 - **header** (response header)
 - **status** (response status code)
-- **delay** (response time)
+- **delay** (response time in seconds, at most 30)
 
 ```console
 $ curl -i 'https://hackwithautomation.com/x?status=307&body=this+is+example+body&delay=1&header=header1:value1&header=header1:value12'
@@ -875,10 +890,11 @@ $ interactsh-server -domain hackwithautomation.com -wildcard
 [DNS] Listening on UDP 157.230.223.165:53
 ```
 
-In wildcard mode, each connected client independently receives all interactions for the shared domain. The server keeps a buffer of recent interactions so that multiple clients can poll without missing data. By default, the buffer holds up to **10,000** interactions per shared key. This can be adjusted via the `INTERACTSH_MAX_SHARED_INTERACTIONS` environment variable:
+In wildcard mode, each connected client independently receives all interactions for the shared domain. The server keeps a buffer of recent interactions so that multiple clients can poll without missing data. By default, the buffer holds up to **10,000** interactions and **32 MiB** per shared key; when it is full, the oldest interactions are dropped (with `-redis-url` the byte limit does not apply and the count limit is applied on poll). These limits can be adjusted via the `INTERACTSH_MAX_SHARED_INTERACTIONS` and `INTERACTSH_MAX_SHARED_BYTES` environment variables:
 
 ```console
 $ export INTERACTSH_MAX_SHARED_INTERACTIONS=50000
+$ export INTERACTSH_MAX_SHARED_BYTES=134217728
 $ interactsh-server -domain hackwithautomation.com -wildcard
 ```
 

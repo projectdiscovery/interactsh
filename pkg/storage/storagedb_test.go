@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -257,7 +258,9 @@ func TestGetInteractionsWithIdForConsumer(t *testing.T) {
 		value := item.(*CorrelationData)
 		value.Lock()
 		require.Nil(t, value.Data)
-		require.Equal(t, 0, value.ReadOffsets["consumer-b"])
+		// positions are sequence numbers: consumer-b stays at 5, the head moves up to it
+		require.Equal(t, uint64(5), value.ReadOffsets["consumer-b"])
+		require.Equal(t, uint64(5), value.sharedHead)
 		value.Unlock()
 	})
 
@@ -367,7 +370,7 @@ func TestSlidingEvictionStrategy(t *testing.T) {
 	require.True(t, ok)
 
 	// Still present after original TTL due to sliding window
-	time.Sleep(testTTL / 2 + smallDelay)
+	time.Sleep(testTTL/2 + smallDelay)
 	_, ok = mem.cache.GetIfPresent("test-sliding")
 	require.True(t, ok)
 
@@ -395,7 +398,115 @@ func TestFixedEvictionStrategy(t *testing.T) {
 	require.True(t, ok)
 
 	// Should be expired after full TTL despite access
-	time.Sleep(testTTL / 2 + 10 * time.Millisecond)
+	time.Sleep(testTTL/2 + 10*time.Millisecond)
 	_, ok = mem.cache.GetIfPresent("test-fixed")
 	require.False(t, ok)
+}
+
+// TestStorageSessionSizeLimit verifies that a correlation-id that is not
+// polled cannot buffer more than MaxSessionSize bytes of interactions, in
+// memory and on disk, and that a poll makes room again.
+func TestStorageSessionSizeLimit(t *testing.T) {
+	tests := []struct {
+		name   string
+		dbPath string
+	}{
+		{name: "memory"},
+		{name: "disk", dbPath: t.TempDir()},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db, err := New(&Options{EvictionTTL: time.Hour, DbPath: tt.dbPath, MaxSessionSize: 4096})
+			require.NoError(t, err)
+			defer func() {
+				_ = db.Close()
+			}()
+
+			priv, pub := generateRSAKeyPair(t)
+			secret := uuid.New().String()
+			correlationID := xid.New().String()
+			require.NoError(t, db.SetIDPublicKey(correlationID, secret, pub))
+
+			// four interactions of 1000 bytes fit in 4096, the rest do not
+			interaction := bytes.Repeat([]byte("a"), 1000)
+			for i := 0; i < 4; i++ {
+				require.NoError(t, db.AddInteraction(correlationID, interaction))
+			}
+			for i := 0; i < 6; i++ {
+				require.ErrorIs(t, db.AddInteraction(correlationID, interaction), ErrSessionBufferFull)
+			}
+
+			data, key, err := db.GetInteractions(correlationID, secret)
+			require.NoError(t, err)
+			require.Len(t, data, 4)
+			require.Equal(t, interaction, clientDecrypt(t, priv, key, data[0]))
+
+			require.NoError(t, db.AddInteraction(correlationID, interaction), "a poll must free the buffer")
+		})
+	}
+}
+
+// TestStorageSessionSizeLimitTakesOneLargeInteraction verifies that an empty
+// buffer takes one interaction larger than MaxSessionSize, so that raising
+// -max-body-size past it does not drop exactly those bodies, and that nothing
+// else is buffered until a poll.
+func TestStorageSessionSizeLimitTakesOneLargeInteraction(t *testing.T) {
+	tests := []struct {
+		name   string
+		dbPath string
+	}{
+		{name: "memory"},
+		{name: "disk", dbPath: t.TempDir()},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db, err := New(&Options{EvictionTTL: time.Hour, DbPath: tt.dbPath, MaxSessionSize: 4096})
+			require.NoError(t, err)
+			defer func() {
+				_ = db.Close()
+			}()
+
+			priv, pub := generateRSAKeyPair(t)
+			secret := uuid.New().String()
+			correlationID := xid.New().String()
+			require.NoError(t, db.SetIDPublicKey(correlationID, secret, pub))
+
+			large := bytes.Repeat([]byte("a"), 10000)
+			require.NoError(t, db.AddInteraction(correlationID, large))
+			require.ErrorIs(t, db.AddInteraction(correlationID, []byte("b")), ErrSessionBufferFull)
+			require.ErrorIs(t, db.AddInteraction(correlationID, large), ErrSessionBufferFull)
+
+			data, key, err := db.GetInteractions(correlationID, secret)
+			require.NoError(t, err)
+			require.Len(t, data, 1)
+			require.Equal(t, large, clientDecrypt(t, priv, key, data[0]))
+
+			require.NoError(t, db.AddInteraction(correlationID, large), "a poll must free the buffer")
+		})
+	}
+}
+
+func TestEmptySecretRejectedForSharedBuckets(t *testing.T) {
+	mem, err := New(&Options{EvictionTTL: time.Hour})
+	require.Nil(t, err)
+	defer func() {
+		_ = mem.Close()
+	}()
+
+	sharedID := "shared-bucket"
+	require.NoError(t, mem.SetID(sharedID))
+
+	// GetInteractions with empty secret must fail
+	_, _, err = mem.GetInteractions(sharedID, "")
+	require.Error(t, err, "empty secret must not allow polling shared bucket")
+
+	// RemoveID with empty secret must fail
+	err = mem.RemoveID(sharedID, "")
+	require.Error(t, err, "empty secret must not allow deregistering shared bucket")
+
+	// UpdateUploads with empty secret must fail
+	err = mem.UpdateUploads(sharedID, "", func(f []UploadedFile) ([]UploadedFile, error) {
+		return f, nil
+	})
+	require.ErrorIs(t, err, ErrInvalidSecretKey, "empty secret must not allow uploads to shared bucket")
 }

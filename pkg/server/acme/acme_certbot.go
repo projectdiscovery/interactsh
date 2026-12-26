@@ -179,4 +179,3 @@ func ExtractCaddyPaths(cfg *certmagic.Config, issuer certmagic.Issuer, domain st
 	err = errors.New("couldn't extract cert and private key paths")
 	return
 }
-
