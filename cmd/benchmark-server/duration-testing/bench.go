@@ -81,9 +81,12 @@ func startClient(idx int) {
 	clients[idx] = client
 
 	log.Printf("client %d registered, sample url: %s\n", idx, client.URL())
-	_ = client.StartPolling(time.Duration(*pollintInterval)*time.Second, func(interaction *server.Interaction) {
+	if err := client.StartPolling(time.Duration(*pollintInterval)*time.Second, func(interaction *server.Interaction) {
 		log.Printf("Client %d polled interaction: %s\n", idx, interaction.FullId)
-	})
+	}); err != nil {
+		log.Printf("client %d failed to start polling: %v\n", idx, err)
+		return
+	}
 
 	dnsClient, err := retryabledns.New([]string{*serverIP + ":53"}, 1)
 	if err != nil {
