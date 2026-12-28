@@ -558,7 +558,9 @@ func (c *Client) getInteractions(callback InteractionCallback) error {
 	builder.WriteString(c.correlationID)
 	builder.WriteString("&secret=")
 	builder.WriteString(c.secretKey)
-	req, err := retryablehttp.NewRequest("GET", builder.String(), nil)
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+	req, err := retryablehttp.NewRequestWithContext(reqCtx, "GET", builder.String(), nil)
 	if err != nil {
 		return err
 	}
@@ -568,12 +570,7 @@ func (c *Client) getInteractions(callback InteractionCallback) error {
 	}
 
 	resp, err := c.httpClient.Do(req)
-	defer func() {
-		if resp != nil && resp.Body != nil {
-			_ = resp.Body.Close()
-			_, _ = io.Copy(io.Discard, resp.Body)
-		}
-	}()
+	defer func() { drainAndClose(resp, cancelReq) }()
 	if err != nil {
 		return err
 	}
@@ -707,7 +704,9 @@ func (c *Client) Close() error {
 		return errkit.Wrap(err, "could not marshal deregister request")
 	}
 	URL := c.serverURL.String() + "/deregister"
-	req, err := retryablehttp.NewRequest("POST", URL, bytes.NewReader(data))
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+	req, err := retryablehttp.NewRequestWithContext(reqCtx, "POST", URL, bytes.NewReader(data))
 	if err != nil {
 		return errkit.Wrap(err, "could not create new request")
 	}
@@ -718,12 +717,7 @@ func (c *Client) Close() error {
 	}
 
 	resp, err := c.httpClient.Do(req)
-	defer func() {
-		if resp != nil && resp.Body != nil {
-			_ = resp.Body.Close()
-			_, _ = io.Copy(io.Discard, resp.Body)
-		}
-	}()
+	defer func() { drainAndClose(resp, cancelReq) }()
 	if err != nil {
 		return errkit.Wrap(err, "could not make deregister request")
 	}
@@ -741,7 +735,8 @@ func (c *Client) Close() error {
 // provided RSA Public Key as well as Correlation Key.
 func (c *Client) performRegistration(serverURL string, payload []byte) error {
 	// By default we attempt registration once before switching to the next server
-	ctx := context.WithValue(context.Background(), retryablehttp.RETRY_MAX, 0)
+	ctx, cancelReq := context.WithCancel(context.WithValue(context.Background(), retryablehttp.RETRY_MAX, 0))
+	defer cancelReq()
 
 	URL := serverURL + "/register"
 	req, err := retryablehttp.NewRequestWithContext(ctx, "POST", URL, bytes.NewReader(payload))
@@ -755,12 +750,7 @@ func (c *Client) performRegistration(serverURL string, payload []byte) error {
 	}
 
 	resp, err := c.httpClient.Do(req)
-	defer func() {
-		if resp != nil && resp.Body != nil {
-			_ = resp.Body.Close()
-			_, _ = io.Copy(io.Discard, resp.Body)
-		}
-	}()
+	defer func() { drainAndClose(resp, cancelReq) }()
 	if err != nil {
 		return errkit.Wrap(err, "could not make register request")
 	}
@@ -928,4 +918,14 @@ func newAnonymousCorrelationID() (string, error) {
 		return "", err
 	}
 	return id.String(), nil
+}
+
+func drainAndClose(resp *http.Response, cancel context.CancelFunc) {
+	if resp == nil || resp.Body == nil {
+		return
+	}
+	stop := time.AfterFunc(verifyDrainTimeout, cancel)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+	stop.Stop()
+	_ = resp.Body.Close()
 }
