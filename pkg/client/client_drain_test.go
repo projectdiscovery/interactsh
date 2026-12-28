@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"net/url"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/retryablehttp-go"
@@ -79,8 +81,53 @@ func TestGetInteractionsDrainsBodyBeforeClose(t *testing.T) {
 	require.ErrorIs(t, err, errAuth)
 	require.NotNil(t, body)
 	require.Equal(t, int64(len(payload)), body.readBeforeClose.Load(), "response body must be drained before Close()")
+	require.True(t, body.closed.Load(), "response body must be closed")
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type stalledBody struct {
+	ctx    context.Context
+	closed atomic.Bool
+}
+
+func (b *stalledBody) Read([]byte) (int, error) {
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (b *stalledBody) Close() error {
+	b.closed.Store(true)
+	return nil
+}
+
+func TestDrainAndCloseCapsBytes(t *testing.T) {
+	large := bytes.Repeat([]byte("y"), 128*1024)
+	body := &trackingBody{ReadCloser: io.NopCloser(bytes.NewReader(large))}
+	resp := &http.Response{Body: body}
+	_, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	drainAndClose(resp, cancel)
+	require.Equal(t, int64(64*1024), body.readBeforeClose.Load())
+	require.True(t, body.closed.Load())
+}
+
+func TestDrainAndCloseCancelsStalledBody(t *testing.T) {
+	saved := verifyDrainTimeout
+	verifyDrainTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { verifyDrainTimeout = saved })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	body := &stalledBody{ctx: ctx}
+	resp := &http.Response{Body: body}
+
+	start := time.Now()
+	drainAndClose(resp, cancel)
+	require.Less(t, time.Since(start), 2*time.Second)
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	require.True(t, body.closed.Load())
+}
