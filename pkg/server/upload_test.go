@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -364,4 +366,181 @@ func TestUploadStoreRejectsUnwritableDirectory(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, entries, "the probe file must not be left behind")
 	})
+}
+
+// SessionRemovalDone is the signal the storage layer waits on before it lets a
+// replacement use an evicted id again, so it has to mean the directory is gone,
+// not that the deletion was queued.
+func TestUploadStoreSessionRemovalDone(t *testing.T) {
+	store := newTestUploadStore(t, nil)
+	store.Start()
+	t.Cleanup(func() { _ = store.Close() })
+
+	id := newCorrelationID(t)
+	_, _, err := store.Save(id, "evil.dtd", []byte("payload"), 0)
+	require.NoError(t, err)
+
+	// Nothing outstanding: a caller must never wait for a removal that was
+	// never queued.
+	select {
+	case <-store.SessionRemovalDone(id):
+	default:
+		t.Fatal("a session with no queued removal must report completion")
+	}
+
+	store.RemoveSession(id)
+	done := store.SessionRemovalDone(id)
+	<-done
+
+	_, err = os.Stat(filepath.Join(store.sessionsRoot, id))
+	require.True(t, os.IsNotExist(err), "completion was reported before the directory was removed")
+
+	// A second removal of the same id reuses the signal rather than leaving a
+	// caller on a channel nothing will close.
+	store.RemoveSession(id)
+	<-store.SessionRemovalDone(id)
+}
+
+// A removal that fails leaves the predecessor's files where a replacement for
+// the same id would write, so it is retried before the failure is reported.
+func TestUploadStoreSessionRemovalRetries(t *testing.T) {
+	store := newTestUploadStore(t, nil)
+	store.Start()
+	t.Cleanup(func() { _ = store.Close() })
+
+	id := newCorrelationID(t)
+	_, _, err := store.Save(id, "evil.dtd", []byte("payload"), 0)
+	require.NoError(t, err)
+
+	var attempts atomic.Int32
+	store.removeAll = func(dir string) error {
+		if attempts.Add(1) == 1 {
+			return errors.New("directory is busy")
+		}
+		return os.RemoveAll(filepath.Join(store.Root(), dir))
+	}
+
+	store.RemoveSession(id)
+	<-store.SessionRemovalDone(id)
+
+	require.EqualValues(t, 2, attempts.Load(), "the first failure must be retried")
+	_, err = os.Stat(filepath.Join(store.sessionsRoot, id))
+	require.True(t, os.IsNotExist(err), "the retry must leave the directory removed")
+}
+
+// A removal that never succeeds still completes its signal: a permanent
+// filesystem failure must not strand the id for the rest of the server's life.
+func TestUploadStoreSessionRemovalFailureStillCompletes(t *testing.T) {
+	store := newTestUploadStore(t, nil)
+	store.Start()
+	t.Cleanup(func() { _ = store.Close() })
+
+	id := newCorrelationID(t)
+	_, _, err := store.Save(id, "evil.dtd", []byte("payload"), 0)
+	require.NoError(t, err)
+
+	var attempts atomic.Int32
+	store.removeAll = func(string) error {
+		attempts.Add(1)
+		return errors.New("directory is busy")
+	}
+
+	store.RemoveSession(id)
+	<-store.SessionRemovalDone(id)
+
+	require.EqualValues(t, removalAttempts, attempts.Load())
+}
+
+// A removal requested after Close must still complete its signal: the deleter
+// has drained and exited, so a request that were merely buffered would never be
+// answered and the caller would wait for the life of the process.
+func TestUploadStoreRemovalAfterCloseCompletes(t *testing.T) {
+	store := newTestUploadStore(t, nil)
+	store.Start()
+
+	id := newCorrelationID(t)
+	_, _, err := store.Save(id, "evil.dtd", []byte("payload"), 0)
+	require.NoError(t, err)
+	require.NoError(t, store.Close())
+
+	store.RemoveSession(id)
+	select {
+	case <-store.SessionRemovalDone(id):
+	default:
+		t.Fatal("a removal requested after Close must still complete its signal")
+	}
+}
+
+// Two removals of the same session must not each subtract its bytes: the second
+// finds nothing to delete and must not report the first one's saving again.
+func TestRemoveSessionSubtractsOnce(t *testing.T) {
+	store := newTestUploadStore(t, nil)
+	store.Start()
+	t.Cleanup(func() { _ = store.Close() })
+
+	id := newCorrelationID(t)
+	_, _, err := store.Save(id, "a.bin", make([]byte, 1024), 0)
+	require.NoError(t, err)
+	before := store.totalBytes.Load()
+
+	// Slow the deletion enough that every caller reads the directory's size
+	// before the first one finishes, which is the state that double-subtracted.
+	store.removeAll = func(dir string) error {
+		time.Sleep(20 * time.Millisecond)
+		return os.RemoveAll(filepath.Join(store.Root(), dir))
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			store.removeSessionNow(id)
+		}()
+	}
+	wg.Wait()
+
+	require.Equal(t, before-1024, store.totalBytes.Load(), "the same bytes must not be released twice")
+}
+
+// Removals beyond the bounded delete queue go to one overflow worker rather than
+// a goroutine each, and every one of them still completes.
+func TestUploadStoreOverflowRemovalsComplete(t *testing.T) {
+	store := newTestUploadStore(t, nil)
+	store.Start()
+	t.Cleanup(func() { _ = store.Close() })
+
+	release := make(chan struct{})
+	store.removeAll = func(dir string) error {
+		<-release
+		return os.RemoveAll(filepath.Join(store.Root(), dir))
+	}
+
+	// More ids than the queue holds, so the tail takes the overflow path.
+	const ids = deleteQueueSize + 64
+	done := make(chan struct{}, ids)
+	for range ids {
+		id := newCorrelationID(t)
+		store.RemoveSession(id)
+		go func() {
+			<-store.SessionRemovalDone(id)
+			done <- struct{}{}
+		}()
+	}
+	close(release)
+
+	for range ids {
+		select {
+		case <-done:
+		case <-time.After(30 * time.Second):
+			t.Fatal("an overflow removal never completed")
+		}
+	}
+
+	store.overflowMu.Lock()
+	left := len(store.overflow)
+	capacity := cap(store.overflow)
+	store.overflowMu.Unlock()
+	require.Zero(t, left, "the overflow queue must be drained")
+	require.Zero(t, capacity, "a drained overflow queue keeps no consumed entries alive")
 }

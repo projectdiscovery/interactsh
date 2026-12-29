@@ -126,10 +126,14 @@ func (s *StorageDB) onCacheRemoval(key cache.Key, value cache.Value) {
 		// written for it and then removed by the cleanup below.
 		s.pendingMu.Lock()
 		data, pending := s.pendingReReg[k]
-		s.pendingMu.Unlock()
 		if pending {
+			// Reserve the id while the cleanup below runs: it stays out of
+			// registered and out of the cache, so a second registration cannot
+			// slip into the gap and no interaction is written for it yet.
+			s.publishing[k] = struct{}{}
 			replacement = data
 		}
+		s.pendingMu.Unlock()
 		s.registeredMu.Unlock()
 	}
 	if s.Options.UseDisk() && s.db != nil {
@@ -142,30 +146,12 @@ func (s *StorageDB) onCacheRemoval(key cache.Key, value cache.Value) {
 	// (64 entries) can fill under polling load and a blocked send would deadlock
 	// the worker. The expired entry is out of the store, so a detached Put lands
 	// on a fresh slot.
-	publish := false
+	var cleanupDone <-chan struct{}
+	if replacement != nil && s.Options.OnEvictionDone != nil {
+		cleanupDone = s.Options.OnEvictionDone(k)
+	}
 	if replacement != nil {
-		s.registeredMu.Lock()
-		s.pendingMu.Lock()
-		current, stillPending := s.pendingReReg[k]
-		publish = stillPending && current == replacement
-		if publish {
-			delete(s.pendingReReg, k)
-			s.registered[k] = &registeredEntry{data: replacement, at: time.Now()}
-			s.publishing[k] = struct{}{}
-		}
-		s.pendingMu.Unlock()
-		s.registeredMu.Unlock()
-	}
-	if replacement != nil && !publish {
-		s.cancelReplacement(replacement)
-	}
-	if publish {
-		go func() {
-			s.cache.Put(k, replacement)
-			s.registeredMu.Lock()
-			delete(s.publishing, k)
-			s.registeredMu.Unlock()
-		}()
+		go s.publishReplacement(k, replacement, cleanupDone)
 	}
 	cd, _ := value.(*CorrelationData)
 	// Only fire for client sessions (entries with a SecretKey),
@@ -184,6 +170,38 @@ func (s *StorageDB) onCacheRemoval(key cache.Key, value cache.Value) {
 // but never published, because the id was removed while its predecessor's
 // cleanup ran. The server counted it as a session when SetIDPublicKey returned,
 // so the count has to come down here or it stays up for good.
+// publishReplacement gives a held replacement its id once the predecessor's
+// cleanup has finished. The decision is taken after the wait, not before: the
+// id can be released while the cleanup runs, and a replacement released that
+// way must stay gone rather than be published into resources being deleted.
+func (s *StorageDB) publishReplacement(k string, replacement *CorrelationData, cleanupDone <-chan struct{}) {
+	if cleanupDone != nil {
+		<-cleanupDone
+	}
+	s.registeredMu.Lock()
+	s.pendingMu.Lock()
+	current, stillPending := s.pendingReReg[k]
+	publish := stillPending && current == replacement
+	if publish {
+		delete(s.pendingReReg, k)
+		s.registered[k] = &registeredEntry{data: replacement, at: time.Now()}
+	} else {
+		delete(s.publishing, k)
+	}
+	s.pendingMu.Unlock()
+	s.registeredMu.Unlock()
+	if !publish {
+		s.cancelReplacement(replacement)
+		return
+	}
+	// Never Put from the cache's event worker: its events channel can fill under
+	// polling load, and a blocked send would deadlock the worker.
+	s.cache.Put(k, replacement)
+	s.registeredMu.Lock()
+	delete(s.publishing, k)
+	s.registeredMu.Unlock()
+}
+
 func (s *StorageDB) cancelReplacement(replacement *CorrelationData) {
 	if s.Options.OnRemoval != nil && replacement != nil && replacement.SecretKey != "" {
 		s.Options.OnRemoval()

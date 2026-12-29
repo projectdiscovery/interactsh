@@ -330,10 +330,14 @@ func main() {
 		}
 
 		// Deleting a session's files is driven by the correlation-id leaving
-		// the cache, whatever the reason.
+		// the cache, whatever the reason. The deletion is queued, not done, so
+		// OnEvictionDone reports when the directory is actually gone: a client
+		// that re-registers an evicted id must not be able to upload into it
+		// before then, or its files go with the predecessor's.
 		storeOptions.OnEviction = func(correlationID string, _ *storage.CorrelationData) {
 			uploadStore.RemoveSession(correlationID)
 		}
+		storeOptions.OnEvictionDone = uploadStore.SessionRemovalDone
 	}
 
 	var err error

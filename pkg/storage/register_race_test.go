@@ -202,13 +202,20 @@ func TestOnCacheRemovalPublishesPendingReRegistration(t *testing.T) {
 
 	mem.onCacheRemoval("abc", oldData)
 
-	require.Empty(t, mem.pendingReReg)
-	mem.registeredMu.Lock()
-	entry, ok := mem.registered["abc"]
-	mem.registeredMu.Unlock()
-	require.True(t, ok, "pending replacement not recorded")
-	require.Same(t, newData, entry.data)
-	// The cache publish is detached from the event worker; wait for it.
+	// The publish is detached from the event worker, so wait for it to land
+	// rather than assuming it is synchronous.
+	require.Eventually(t, func() bool {
+		mem.registeredMu.Lock()
+		entry, ok := mem.registered["abc"]
+		mem.registeredMu.Unlock()
+		return ok && entry.data == newData
+	}, 2*time.Second, time.Millisecond, "pending replacement not recorded")
+	require.Eventually(t, func() bool {
+		mem.pendingMu.Lock()
+		defer mem.pendingMu.Unlock()
+		_, pending := mem.pendingReReg["abc"]
+		return !pending
+	}, 2*time.Second, time.Millisecond, "the handoff left the replacement pending")
 	require.Eventually(t, func() bool {
 		v, found := mem.cache.GetIfPresent("abc")
 		return found && v.(*CorrelationData) == newData
@@ -237,10 +244,16 @@ func TestOnCacheRemovalHandoffRejectsConcurrentRegistration(t *testing.T) {
 		mem.onCacheRemoval("abc", &CorrelationData{SecretKey: "old"})
 
 		err = <-regErr
-		mem.registeredMu.Lock()
-		entry, ok := mem.registered["abc"]
-		mem.registeredMu.Unlock()
-		require.True(t, ok, "no registration recorded")
+		// The pending replacement is published on a detached goroutine, so the
+		// recorded entry may land just after the callback returns.
+		var entry *registeredEntry
+		require.Eventually(t, func() bool {
+			mem.registeredMu.Lock()
+			defer mem.registeredMu.Unlock()
+			var ok bool
+			entry, ok = mem.registered["abc"]
+			return ok
+		}, 2*time.Second, time.Millisecond, "no registration recorded")
 		// The cache publish may be detached; wait for it, then the map and
 		// the cache must agree on the single winner.
 		require.Eventually(t, func() bool {
@@ -277,4 +290,86 @@ func TestSetIDPublicKeyRejectsWhilePublicationInFlight(t *testing.T) {
 	mem.registeredMu.Unlock()
 
 	require.Error(t, mem.SetIDPublicKey("abc", "second", pub), "an unpublished registration must stay authoritative")
+}
+
+// The resources an eviction releases are keyed by the correlation-id - the
+// upload directory is - so a replacement must not be usable until that cleanup
+// has actually finished. Publishing it first lets it write into the resources
+// being removed, and the write goes with them.
+func TestReplacementHeldUntilEvictionCleanupFinishes(t *testing.T) {
+	cleanupDone := make(chan struct{})
+	var asked atomic.Bool
+	mem, err := New(&Options{
+		EvictionTTL:      time.Minute,
+		EvictionStrategy: EvictionStrategySliding,
+		OnEviction:       func(string, *CorrelationData) {},
+		OnEvictionDone: func(string) <-chan struct{} {
+			asked.Store(true)
+			return cleanupDone
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = mem.Close() })
+
+	replacement := &CorrelationData{SecretKey: "new"}
+	mem.pendingReReg["abc"] = replacement
+	mem.onCacheRemoval("abc", &CorrelationData{SecretKey: "old"})
+
+	require.Eventually(t, asked.Load, 2*time.Second, time.Millisecond, "the cleanup's completion was never asked for")
+
+	// Held: the id is reserved but unusable, so no interaction can be written
+	// for a session whose predecessor's files are still being deleted.
+	require.ErrorIs(t, mem.AddInteraction("abc", []byte(`{"protocol":"dns"}`)), ErrCorrelationIdNotFound)
+	_, found := mem.cache.GetIfPresent("abc")
+	require.False(t, found, "replacement became visible before the cleanup finished")
+
+	close(cleanupDone)
+
+	require.Eventually(t, func() bool {
+		v, found := mem.cache.GetIfPresent("abc")
+		return found && v.(*CorrelationData) == replacement
+	}, 2*time.Second, time.Millisecond, "replacement was never published after the cleanup finished")
+	require.NoError(t, mem.AddInteraction("abc", []byte(`{"protocol":"dns"}`)))
+
+	// The reservation is cleared after the Put, so wait for it to clear rather
+	// than reading the flag in the instant the cache became visible.
+	require.Eventually(t, func() bool {
+		mem.registeredMu.Lock()
+		defer mem.registeredMu.Unlock()
+		_, inflight := mem.publishing["abc"]
+		return !inflight
+	}, 2*time.Second, time.Millisecond, "the reservation must be released once the replacement is published")
+}
+
+// A replacement whose id was released while the cleanup ran stays gone: the
+// reservation is dropped and nothing is published.
+func TestReplacementDroppedWhenReleasedDuringCleanup(t *testing.T) {
+	cleanupDone := make(chan struct{})
+	mem, err := New(&Options{
+		EvictionTTL:      time.Minute,
+		EvictionStrategy: EvictionStrategySliding,
+		OnEviction:       func(string, *CorrelationData) {},
+		OnEvictionDone:   func(string) <-chan struct{} { return cleanupDone },
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = mem.Close() })
+
+	mem.pendingReReg["abc"] = &CorrelationData{SecretKey: "new"}
+	mem.onCacheRemoval("abc", &CorrelationData{SecretKey: "old"})
+
+	mem.pendingMu.Lock()
+	delete(mem.pendingReReg, "abc")
+	mem.pendingMu.Unlock()
+	close(cleanupDone)
+
+	// The publish runs on its own goroutine, so wait for it to reach its
+	// decision before judging what it decided.
+	require.Eventually(t, func() bool {
+		mem.registeredMu.Lock()
+		defer mem.registeredMu.Unlock()
+		_, inflight := mem.publishing["abc"]
+		return !inflight
+	}, 2*time.Second, time.Millisecond, "reservation left behind")
+	_, found := mem.cache.GetIfPresent("abc")
+	require.False(t, found, "a cancelled replacement must not be published")
 }
