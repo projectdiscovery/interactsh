@@ -565,6 +565,13 @@ func (c *Client) StartPolling(duration time.Duration, callback InteractionCallba
 	return nil
 }
 
+// duplicateRegistration is what the server answers when the correlation id is
+// already registered. It is the one rejection that means the session is alive.
+const duplicateRegistration = "already exists"
+
+// redactedValue stands in for a credential removed from a log line.
+const redactedValue = "[redacted]"
+
 // pollFailureLine renders the line for a failed poll, keeping the two causes that
 // callers rely on distinct from the rest.
 func (c *Client) pollFailureLine(err error) string {
@@ -591,9 +598,29 @@ func (c *Client) renewalFailureLine(err error) string {
 // in its query string, and a transport error quotes the URL it failed on, so
 // logging the error as it comes writes the secret somewhere it does not belong.
 func (c *Client) redactSessionValues(message string) string {
-	for _, value := range []string{c.secretKey, c.correlationID, c.token} {
-		if value != "" {
-			message = strings.ReplaceAll(message, value, "[redacted]")
+	redact := func(value string) {
+		if value == "" {
+			return
+		}
+		// A transport error quotes the URL it failed on, so a value can appear
+		// escaped there: %22 for a quote, + or %20 for a space, and so on.
+		for _, form := range []string{value, url.QueryEscape(value), url.PathEscape(value)} {
+			if form != "" {
+				message = strings.ReplaceAll(message, form, redactedValue)
+			}
+		}
+	}
+
+	redact(c.secretKey)
+	redact(c.correlationID)
+	redact(c.token)
+	if c.serverURL != nil && c.serverURL.User != nil {
+		if password, ok := c.serverURL.User.Password(); ok {
+			redact(password)
+			// the form userinfo uses for a password containing a colon
+			if userinfo := url.UserPassword("", password).String(); len(userinfo) > 2 {
+				redact(strings.TrimSuffix(strings.TrimPrefix(userinfo, ":"), "@"))
+			}
 		}
 	}
 	return message
@@ -859,17 +886,23 @@ func (c *Client) register(serverURL string, payload []byte) (bool, error) {
 	}
 	if resp.StatusCode != http.StatusOK {
 		data, _ := io.ReadAll(resp.Body)
-		return true, fmt.Errorf("could not register to server: %s", string(data))
+		// The one answer that means the session is alive: the server refusing a
+		// registration because the id is already registered. Every other answer
+		// means the renewal did not happen, so keep-alive must report it.
+		if resp.StatusCode == http.StatusBadRequest && strings.Contains(string(data), duplicateRegistration) {
+			return true, fmt.Errorf("could not register to server: %s", string(data))
+		}
+		return false, fmt.Errorf("could not register to server: %s", string(data))
 	}
 	response := &types.RegisterResponse{}
 	if err := json.NewDecoder(resp.Body).Decode(response); err != nil {
-		return true, errkit.Wrap(err, "could not register to server")
+		return false, errkit.Wrap(err, "could not decode the register response")
 	}
 	if response.Message == "" {
-		return true, errors.New("could not get register response")
+		return false, errors.New("could not get register response")
 	}
 	if response.Message != "registration successful" {
-		return true, fmt.Errorf("could not get register response: %s", response.Message)
+		return false, fmt.Errorf("could not get register response: %s", response.Message)
 	}
 
 	// A successful registration is authoritative about what the server offers,

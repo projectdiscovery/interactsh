@@ -160,12 +160,12 @@ func recoveryLines(out string) int {
 	return strings.Count(out, "Polling works again after")
 }
 
-// A keep-alive attempt that cannot reach the server is reported once, and an
-// attempt the server answers (even with an error) is not reported at all: the
-// session is still alive and the rejection is expected.
+// A keep-alive attempt that cannot reach the server is reported once, and a
+// registration the server refuses because the id is already registered is not
+// reported at all: that answer means the session is alive.
 func TestKeepAliveReportsUnreachableServerOnce(t *testing.T) {
 	var (
-		rejecting   atomic.Bool
+		duplicate   atomic.Bool
 		unreachable atomic.Bool
 	)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -181,13 +181,15 @@ func TestKeepAliveReportsUnreachableServerOnce(t *testing.T) {
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
-		if rejecting.Load() && r.URL.Path == "/register" {
-			w.WriteHeader(http.StatusInternalServerError)
+		if r.URL.Path == "/register" && duplicate.Load() {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"message":"could not set id and public key: correlation-id provided already exists"}`))
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(&types.RegisterResponse{Message: "registration successful"})
 	}))
+	t.Cleanup(ts.Close)
 
 	log := &captureWriter{}
 	c, err := New(&Options{
@@ -199,18 +201,51 @@ func TestKeepAliveReportsUnreachableServerOnce(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.Close() })
 
-	// the server answers with an error: reached, so nothing is reported
-	rejecting.Store(true)
+	// the server refuses the duplicate: the session is alive, so nothing is reported
+	duplicate.Store(true)
 	time.Sleep(80 * time.Millisecond)
-	require.Zero(t, renewalLines(log.String()), "a rejection is not a failure to reach the server: %s", log.String())
+	require.Zero(t, renewalLines(log.String()), "a duplicate rejection is not a failure to renew: %s", log.String())
 
 	// the server stops answering: reported once however many attempts
+	duplicate.Store(false)
 	unreachable.Store(true)
 	require.Eventually(t, func() bool {
 		return renewalLines(log.String()) > 0
 	}, 2*time.Second, 5*time.Millisecond, "an unreachable server must be reported")
 	time.Sleep(80 * time.Millisecond)
 	require.Equal(t, 1, renewalLines(log.String()), "one line for the whole outage: %s", log.String())
+}
+
+// An answer that reaches the server but does not renew the session is a failure:
+// only the duplicate rejection confirms the session is alive.
+func TestKeepAliveReportsServerError(t *testing.T) {
+	var registrations atomic.Int64
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/register" && registrations.Add(1) > 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("upstream is down"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(&types.RegisterResponse{Message: "registration successful"})
+	}))
+	t.Cleanup(ts.Close)
+
+	log := &captureWriter{}
+	c, err := New(&Options{
+		ServerURL:           ts.URL,
+		DisableHTTPFallback: true,
+		KeepAliveInterval:   10 * time.Millisecond,
+		Logger:              testLogger(log),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+
+	require.Eventually(t, func() bool {
+		return renewalLines(log.String()) > 0
+	}, 2*time.Second, 5*time.Millisecond, "a 500 from the renewal endpoint must be reported: %s", log.String())
+	time.Sleep(60 * time.Millisecond)
+	require.Equal(t, 1, renewalLines(log.String()), "one line for the run: %s", log.String())
 }
 
 // renewalLines counts the keep-alive outage lines in captured log output.
@@ -336,4 +371,24 @@ func TestFailureLinesHideEveryCredential(t *testing.T) {
 	require.NotContains(t, poll, "session-secret")
 	require.NotContains(t, poll, "correlation-id")
 	require.NotContains(t, poll, "token-value")
+}
+
+// A credential can appear escaped in a quoted URL. A URL password containing a
+// colon is escaped differently inside userinfo than in a query value, and a
+// hand-edited session secret can contain a quote.
+func TestRedactSessionValuesCoversEscapedForms(t *testing.T) {
+	u, err := url.Parse("https://user:pa:ss:word@interactsh.example")
+	require.NoError(t, err)
+	const secret = `quoted"secret`
+	c := &Client{serverURL: u, secretKey: secret, correlationID: "correlation-id", token: "token-value"}
+
+	escapedPassword := url.UserPassword("", "pa:ss:word").String() // :pa%3Ass%3Aword@
+	message := `Post "https://user` + escapedPassword + `interactsh.example/register?secret=` +
+		url.QueryEscape(secret) + `": connection refused`
+
+	got := c.redactSessionValues(message)
+	require.NotContains(t, got, "pa%3Ass%3Aword", "the escaped URL password must go")
+	require.NotContains(t, got, "pa:ss:word", "the raw URL password must go")
+	require.NotContains(t, got, url.QueryEscape(secret), "the escaped secret must go")
+	require.Contains(t, got, redactedValue)
 }
