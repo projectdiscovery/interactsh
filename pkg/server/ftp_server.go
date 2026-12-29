@@ -25,7 +25,9 @@ import (
 // FTPServer is a ftp server instance
 type FTPServer struct {
 	options    *Options
+	fs         afero.Fs
 	ftpServer  *ftpserver.FtpServer
+	mu         sync.Mutex
 	ftpsServer *ftpserver.FtpServer
 }
 
@@ -52,6 +54,7 @@ func NewFTPServer(options *Options) (*FTPServer, error) {
 	// The read-only layer refuses every write that ftpSession does not
 	// already turn into a no-op.
 	fs := afero.NewReadOnlyFs(afero.NewBasePathFs(afero.NewOsFs(), root))
+	server.fs = fs
 
 	server.ftpServer = ftpserver.NewFtpServer(&ftpDriver{server: server, fs: fs, port: options.FtpPort})
 
@@ -80,14 +83,29 @@ func NewFTPServer(options *Options) (*FTPServer, error) {
 	return server, nil
 }
 
-// ListenAndServe listens on smtp and/or smtps ports for the server.
+// ListenAndServe listens on ftp and/or ftps ports for the server.
 func (h *FTPServer) ListenAndServe(tlsConfig *tls.Config, ftpAlive chan bool, ftpsAlive chan bool) {
 	go func() {
 		if tlsConfig == nil {
 			return
 		}
+		h.mu.Lock()
+		ftps := h.ftpsServer
+		if ftps == nil {
+			cfg := tlsConfig.Clone()
+			cfg.NextProtos = []string{"ftp"}
+			ftps = ftpserver.NewFtpServer(&ftpDriver{
+				server:    h,
+				fs:        h.fs,
+				port:      h.options.FtpsPort,
+				tlsConfig: func() (*tls.Config, error) { return cfg, nil },
+			})
+			h.ftpsServer = ftps
+		}
+		h.mu.Unlock()
+
 		ftpsAlive <- true
-		if err := h.ftpsServer.ListenAndServe(); err != nil {
+		if err := ftps.ListenAndServe(); err != nil {
 			gologger.Error().Msgf("Could not serve ftp on tls: %s\n", err)
 			ftpsAlive <- false
 		}
@@ -95,15 +113,18 @@ func (h *FTPServer) ListenAndServe(tlsConfig *tls.Config, ftpAlive chan bool, ft
 
 	ftpAlive <- true
 	if err := h.ftpServer.ListenAndServe(); err != nil {
-		gologger.Error().Msgf("Could not serve ftp on port 21: %s\n", err)
+		gologger.Error().Msgf("Could not serve ftp on port %d: %s\n", h.options.FtpPort, err)
 		ftpAlive <- false
 	}
 }
 
 func (h *FTPServer) Close() {
 	_ = h.ftpServer.Stop()
-	if h.ftpsServer != nil {
-		_ = h.ftpsServer.Stop()
+	h.mu.Lock()
+	ftps := h.ftpsServer
+	h.mu.Unlock()
+	if ftps != nil {
+		_ = ftps.Stop()
 	}
 }
 
@@ -204,7 +225,7 @@ var errFTPNoTLS = errors.New("TLS is not enabled on this port")
 
 func (d *ftpDriver) GetSettings() (*ftpserver.Settings, error) {
 	settings := &ftpserver.Settings{
-		ListenAddr: formatAddress("", d.port),
+		ListenAddr: formatAddress(d.server.options.ListenIP, d.port),
 		// Dialing active-mode data connections from port 20 needs a privilege
 		// the server may not have.
 		ActiveTransferPortNon20: true,
