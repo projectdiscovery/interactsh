@@ -498,9 +498,22 @@ func (s *StorageDB) compactConsumedData(value *CorrelationData, id string) {
 	s.enforceMaxBuffer(value, id)
 }
 
+const (
+	// evictionScanThreshold is the number of consumers up to which stale ones
+	// are looked for on every call.
+	evictionScanThreshold = 1024
+	// evictionScanInterval is how often larger buckets are checked.
+	evictionScanInterval = time.Minute
+)
+
 func (s *StorageDB) evictStaleConsumers(value *CorrelationData, id string) {
-	if s.Options.EvictionTTL > 0 {
-		now := time.Now()
+	now := time.Now()
+	// Checking every consumer is O(consumers) and happens on each poll, under
+	// the bucket lock. Large buckets are therefore checked once per interval.
+	due := len(value.LastSeen) <= evictionScanThreshold ||
+		now.Sub(value.lastEvictionScan) >= min(evictionScanInterval, s.Options.EvictionTTL)
+	if s.Options.EvictionTTL > 0 && due {
+		value.lastEvictionScan = now
 		for cid, lastSeen := range value.LastSeen {
 			if now.Sub(lastSeen) > s.Options.EvictionTTL {
 				delete(value.ReadOffsets, cid)

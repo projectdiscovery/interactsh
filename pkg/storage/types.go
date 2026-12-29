@@ -56,4 +56,7 @@ type CorrelationData struct {
 	sharedSize  int
 	sharedSizes []int
 	sharedHead  uint64
+	// lastEvictionScan is when the consumers were last checked for staleness.
+	// Guarded by the embedded Mutex.
+	lastEvictionScan time.Time
 }
