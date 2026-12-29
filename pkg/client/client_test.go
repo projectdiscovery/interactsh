@@ -10,6 +10,8 @@ import (
 	"github.com/projectdiscovery/gologger/levels"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -101,11 +103,20 @@ func TestNewAcceptsServerURLWithOptionalTrailingSlash(t *testing.T) {
 }
 
 type testBufferWriter struct {
+	mu  sync.Mutex
 	buf bytes.Buffer
 }
 
 func (w *testBufferWriter) Write(data []byte, level levels.Level) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	w.buf.Write(data)
+}
+
+func (w *testBufferWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
 }
 
 func TestClient_CustomLogger(t *testing.T) {
@@ -156,10 +167,13 @@ func TestClient_CustomLogger(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, customLogger, c.logger)
 
-		// Poll returns invalid JSON, which should log to customLogger
-		err = c.getInteractions(func(*types.Interaction) {})
-		require.Error(t, err)
-		require.Contains(t, bw.buf.String(), "Could not decode interactions")
+		// Poll returns invalid JSON. The polling loop reports the failure through
+		// the caller's logger, once for the run of failures.
+		require.NoError(t, c.StartPolling(10*time.Millisecond, func(*types.Interaction) {}))
+		require.Eventually(t, func() bool {
+			return strings.Contains(bw.String(), "could not decode the poll response")
+		}, 2*time.Second, 5*time.Millisecond, "the failure must reach the caller's logger: %s", bw.String())
+		require.NoError(t, c.StopPolling())
 
 		require.NoError(t, c.Close())
 	})

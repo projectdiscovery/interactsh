@@ -313,6 +313,12 @@ func New(options *Options) (*Client, error) {
 	// start a keep alive routine
 	client.quitKeepAliveChan = make(chan struct{})
 	if options.KeepAliveInterval > 0 {
+		renewals := &failureRun{
+			logf: func(format string, args ...any) {
+				client.logger.Error().Msgf(format+"\n", args...)
+			},
+			failure: client.renewalFailureLine,
+		}
 		ticker := time.NewTicker(options.KeepAliveInterval)
 		client.keepAlive.Add(1)
 		go func() {
@@ -334,15 +340,23 @@ func New(options *Options) (*Client, error) {
 					// todo: internal logic needs a complete redesign
 					pubKeyData, err := encodePublicKey(client.pubKey)
 					if err != nil {
+						client.logger.Error().Msgf("Could not encode the public key for the session renewal: %v; keep-alive stopped\n", err)
 						return
 					}
 					// attempts to re-register - server will reject is already existing
 					registrationRequest, err := encodeRegistrationRequest(pubKeyData, client.secretKey, client.correlationID)
 					if err != nil {
+						client.logger.Error().Msgf("Could not build the session renewal request: %v; keep-alive stopped\n", err)
 						return
 					}
-					// silently fails to re-register if the session is still alive
-					_ = client.performRegistration(client.serverURL.String(), registrationRequest)
+					// A rejection means the session is still alive, and is expected. An attempt
+					// that never reached the server is the failure that matters here, and it used
+					// to be dropped together with the rejection.
+					if reached, err := client.register(client.serverURL.String(), registrationRequest); reached {
+						renewals.recovered()
+					} else {
+						renewals.failed(err)
+					}
 				case <-client.quitKeepAliveChan:
 					ticker.Stop()
 					return
@@ -512,6 +526,14 @@ func (c *Client) StartPolling(duration time.Duration, callback InteractionCallba
 
 	c.State.Store(Polling)
 
+	failures := &failureRun{
+		logf: func(format string, args ...any) {
+			c.logger.Error().Msgf(format+"\n", args...)
+		},
+		failure:  c.pollFailureLine,
+		recovery: "Polling works again after %d failed attempt(s)",
+	}
+
 	ticker := time.NewTicker(duration)
 	quitChan := make(chan struct{})
 	c.quitChan = quitChan
@@ -529,14 +551,11 @@ func (c *Client) StartPolling(duration time.Duration, callback InteractionCallba
 			}
 			select {
 			case <-ticker.C:
-				err := c.getInteractions(callback)
-				if err != nil {
-					if errkit.Is(err, errAuth) {
-						c.logger.Error().Msgf("Could not authenticate to the server %v", err)
-					} else if errkit.Is(err, storage.ErrCorrelationIdNotFound) {
-						c.logger.Error().Msgf("The correlation id was not found (probably evicted due to inactivity): %v", err)
-					}
+				if err := c.getInteractions(callback); err != nil {
+					failures.failed(err)
+					continue
 				}
+				failures.recovered()
 			case <-quitChan:
 				return
 			}
@@ -544,6 +563,103 @@ func (c *Client) StartPolling(duration time.Duration, callback InteractionCallba
 	}()
 
 	return nil
+}
+
+// duplicateRegistration is what the server answers when the correlation id is
+// already registered. It is the one rejection that means the session is alive.
+const duplicateRegistration = "already exists"
+
+// redactedValue stands in for a credential removed from a log line.
+const redactedValue = "[redacted]"
+
+// pollFailureLine renders the line for a failed poll, keeping the two causes that
+// callers rely on distinct from the rest.
+func (c *Client) pollFailureLine(err error) string {
+	cause := c.redactSessionValues(err.Error())
+	switch {
+	case errkit.Is(err, errAuth):
+		return fmt.Sprintf("Could not authenticate to the server: %s; polling keeps trying", cause)
+	case errkit.Is(err, storage.ErrCorrelationIdNotFound):
+		return fmt.Sprintf("The correlation id was not found (probably evicted due to inactivity): %s", cause)
+	default:
+		return fmt.Sprintf("Could not poll interactions: %s; polling keeps trying", cause)
+	}
+}
+
+// renewalFailureLine renders the line for a failed session renewal. The server
+// URL is printed redacted: it may carry userinfo, and the log line must not.
+func (c *Client) renewalFailureLine(err error) string {
+	return fmt.Sprintf("Could not renew the session with %s: %s; keep-alive keeps trying",
+		c.serverURL.Redacted(), c.redactSessionValues(err.Error()))
+}
+
+// redactSessionValues removes the session credentials from a message before it
+// reaches a log. The poll request carries the correlation id and the secret key
+// in its query string, and a transport error quotes the URL it failed on, so
+// logging the error as it comes writes the secret somewhere it does not belong.
+func (c *Client) redactSessionValues(message string) string {
+	redact := func(value string) {
+		if value == "" {
+			return
+		}
+		// A transport error quotes the URL it failed on, so a value can appear
+		// escaped there: %22 for a quote, + or %20 for a space, and so on.
+		for _, form := range []string{value, url.QueryEscape(value), url.PathEscape(value)} {
+			if form != "" {
+				message = strings.ReplaceAll(message, form, redactedValue)
+			}
+		}
+	}
+
+	redact(c.secretKey)
+	redact(c.correlationID)
+	redact(c.token)
+	if c.serverURL != nil && c.serverURL.User != nil {
+		if password, ok := c.serverURL.User.Password(); ok {
+			redact(password)
+			// the form userinfo uses for a password containing a colon
+			if userinfo := url.UserPassword("", password).String(); len(userinfo) > 2 {
+				redact(strings.TrimSuffix(strings.TrimPrefix(userinfo, ":"), "@"))
+			}
+		}
+	}
+	return message
+}
+
+// failureRun reports the first failure of a run of failures, and the recovery
+// when one follows. A poll or a keep-alive attempt that fails on every tick used
+// to be either silent or one identical line per tick.
+type failureRun struct {
+	logf func(format string, args ...any)
+	// failure renders the line for the first failure of a run.
+	failure func(err error) string
+	// recovery is printed when a run ends, with the number of attempts as its
+	// only verb. An empty recovery keeps the end of a run quiet.
+	recovery string
+	reported bool
+	attempts int
+}
+
+// failed records a failed attempt and reports it only when it starts a new run.
+func (r *failureRun) failed(err error) {
+	r.attempts++
+	if r.reported {
+		return
+	}
+	r.reported = true
+	r.logf("%s", r.failure(err))
+}
+
+// recovered ends a run of failures, if one is open.
+func (r *failureRun) recovered() {
+	if !r.reported {
+		return
+	}
+	if r.recovery != "" {
+		r.logf(r.recovery, r.attempts)
+	}
+	r.reported = false
+	r.attempts = 0
 }
 
 // getInteractions returns the interactions from the server.
@@ -589,8 +705,9 @@ func (c *Client) getInteractions(callback InteractionCallback) error {
 	}
 	response := &types.PollResponse{}
 	if err := json.NewDecoder(resp.Body).Decode(response); err != nil {
-		c.logger.Error().Msgf("Could not decode interactions: %v\n", err)
-		return err
+		// reported by the polling loop once per run of failures, not here on
+		// every attempt
+		return errkit.Wrap(err, "could not decode the poll response")
 	}
 
 	for _, data := range response.Data {
@@ -734,6 +851,14 @@ func (c *Client) Close() error {
 // performRegistration registers the current client with the master server using the
 // provided RSA Public Key as well as Correlation Key.
 func (c *Client) performRegistration(serverURL string, payload []byte) error {
+	_, err := c.register(serverURL, payload)
+	return err
+}
+
+// register performs a registration attempt and reports whether it reached the
+// server at all. A server that answers with an error still counts as reached:
+// its answer is a verdict on the session, not a failure to reach it.
+func (c *Client) register(serverURL string, payload []byte) (bool, error) {
 	// By default we attempt registration once before switching to the next server
 	ctx, cancelReq := context.WithCancel(context.WithValue(context.Background(), retryablehttp.RETRY_MAX, 0))
 	defer cancelReq()
@@ -741,7 +866,7 @@ func (c *Client) performRegistration(serverURL string, payload []byte) error {
 	URL := serverURL + "/register"
 	req, err := retryablehttp.NewRequestWithContext(ctx, "POST", URL, bytes.NewReader(payload))
 	if err != nil {
-		return errkit.Wrap(err, "could not create new request")
+		return false, errkit.Wrap(err, "could not create new request")
 	}
 	req.ContentLength = int64(len(payload))
 
@@ -752,24 +877,32 @@ func (c *Client) performRegistration(serverURL string, payload []byte) error {
 	resp, err := c.httpClient.Do(req)
 	defer func() { drainAndClose(resp, cancelReq) }()
 	if err != nil {
-		return errkit.Wrap(err, "could not make register request")
+		return false, errkit.Wrap(err, "could not make register request")
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
-		return errors.New("invalid token provided for interactsh server")
+		// The request reached the server but the session was not renewed, so
+		// this must not close a keep-alive failure run as if it had worked.
+		return false, fmt.Errorf("%w: invalid token provided for interactsh server", errAuth)
 	}
 	if resp.StatusCode != http.StatusOK {
 		data, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("could not register to server: %s", string(data))
+		// The one answer that means the session is alive: the server refusing a
+		// registration because the id is already registered. Every other answer
+		// means the renewal did not happen, so keep-alive must report it.
+		if resp.StatusCode == http.StatusBadRequest && strings.Contains(string(data), duplicateRegistration) {
+			return true, fmt.Errorf("could not register to server: %s", string(data))
+		}
+		return false, fmt.Errorf("could not register to server: %s", string(data))
 	}
 	response := &types.RegisterResponse{}
 	if err := json.NewDecoder(resp.Body).Decode(response); err != nil {
-		return errkit.Wrap(err, "could not register to server")
+		return false, errkit.Wrap(err, "could not decode the register response")
 	}
 	if response.Message == "" {
-		return errors.New("could not get register response")
+		return false, errors.New("could not get register response")
 	}
 	if response.Message != "registration successful" {
-		return fmt.Errorf("could not get register response: %s", response.Message)
+		return false, fmt.Errorf("could not get register response: %s", response.Message)
 	}
 
 	// A successful registration is authoritative about what the server offers,
@@ -784,7 +917,7 @@ func (c *Client) performRegistration(serverURL string, payload []byte) error {
 	// (keep-alive) must not undo Polling or Closed
 	c.State.CompareAndSwap(nil, Idle)
 
-	return nil
+	return true, nil
 }
 
 // CapabilitiesKnown reports whether a registration response has been received,
