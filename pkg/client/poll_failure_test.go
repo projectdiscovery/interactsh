@@ -92,7 +92,8 @@ func TestPollFailuresKeepsTheKnownCauses(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			log := &recordingLog{}
-			failures := &failureRun{logf: log.logf, failure: pollFailureLine}
+			c := &Client{secretKey: "session-secret", correlationID: "correlation-id", token: "token-value"}
+			failures := &failureRun{logf: log.logf, failure: c.pollFailureLine}
 			failures.failed(tt.err)
 			require.Len(t, log.lines, 1)
 			require.Contains(t, log.lines[0], tt.want)
@@ -157,18 +158,6 @@ func failingLines(out string) int {
 // recoveryLines counts the recovery lines in captured log output.
 func recoveryLines(out string) int {
 	return strings.Count(out, "Polling works again after")
-}
-
-// pollFailureLine is the polling failure text, the same one StartPolling uses.
-func pollFailureLine(err error) string {
-	switch {
-	case errors.Is(err, errAuth):
-		return fmt.Sprintf("Could not authenticate to the server: %v; polling keeps trying", err)
-	case errors.Is(err, storage.ErrCorrelationIdNotFound):
-		return fmt.Sprintf("The correlation id was not found (probably evicted due to inactivity): %v", err)
-	default:
-		return fmt.Sprintf("Could not poll interactions: %v; polling keeps trying", err)
-	}
 }
 
 // A keep-alive attempt that cannot reach the server is reported once, and an
@@ -323,4 +312,28 @@ func TestKeepAliveReportsRejectedToken(t *testing.T) {
 	time.Sleep(60 * time.Millisecond)
 	require.Equal(t, 1, renewalLines(log.String()), "one line for the run: %s", log.String())
 	require.Contains(t, log.String(), "invalid token")
+}
+
+// Neither the server URL's password, the session secret, the correlation id nor
+// the token may reach a log line.
+func TestFailureLinesHideEveryCredential(t *testing.T) {
+	u, err := url.Parse("https://user:server-password@interactsh.example")
+	require.NoError(t, err)
+	c := &Client{
+		serverURL:     u,
+		secretKey:     "session-secret",
+		correlationID: "correlation-id",
+		token:         "token-value",
+	}
+
+	renewal := c.renewalFailureLine(errors.New(`Post "https://interactsh.example/register?secret=session-secret": connection refused`))
+	require.NotContains(t, renewal, "server-password")
+	require.Contains(t, renewal, "user:xxxxx@interactsh.example", "the user name stays, the password does not")
+	require.NotContains(t, renewal, "session-secret")
+	require.Contains(t, renewal, "[redacted]")
+
+	poll := c.pollFailureLine(errors.New(`Get "https://interactsh.example/poll?id=correlation-id&secret=session-secret": Authorization: token-value`))
+	require.NotContains(t, poll, "session-secret")
+	require.NotContains(t, poll, "correlation-id")
+	require.NotContains(t, poll, "token-value")
 }

@@ -317,10 +317,7 @@ func New(options *Options) (*Client, error) {
 			logf: func(format string, args ...any) {
 				client.logger.Error().Msgf(format+"\n", args...)
 			},
-			failure: func(err error) string {
-				return fmt.Sprintf("Could not renew the session with %s: %s; keep-alive keeps trying",
-					client.serverURL, client.redactSessionValues(err.Error()))
-			},
+			failure: client.renewalFailureLine,
 		}
 		ticker := time.NewTicker(options.KeepAliveInterval)
 		client.keepAlive.Add(1)
@@ -533,17 +530,7 @@ func (c *Client) StartPolling(duration time.Duration, callback InteractionCallba
 		logf: func(format string, args ...any) {
 			c.logger.Error().Msgf(format+"\n", args...)
 		},
-		failure: func(err error) string {
-			cause := c.redactSessionValues(err.Error())
-			switch {
-			case errkit.Is(err, errAuth):
-				return fmt.Sprintf("Could not authenticate to the server: %s; polling keeps trying", cause)
-			case errkit.Is(err, storage.ErrCorrelationIdNotFound):
-				return fmt.Sprintf("The correlation id was not found (probably evicted due to inactivity): %s", cause)
-			default:
-				return fmt.Sprintf("Could not poll interactions: %s; polling keeps trying", cause)
-			}
-		},
+		failure:  c.pollFailureLine,
 		recovery: "Polling works again after %d failed attempt(s)",
 	}
 
@@ -578,12 +565,33 @@ func (c *Client) StartPolling(duration time.Duration, callback InteractionCallba
 	return nil
 }
 
+// pollFailureLine renders the line for a failed poll, keeping the two causes that
+// callers rely on distinct from the rest.
+func (c *Client) pollFailureLine(err error) string {
+	cause := c.redactSessionValues(err.Error())
+	switch {
+	case errkit.Is(err, errAuth):
+		return fmt.Sprintf("Could not authenticate to the server: %s; polling keeps trying", cause)
+	case errkit.Is(err, storage.ErrCorrelationIdNotFound):
+		return fmt.Sprintf("The correlation id was not found (probably evicted due to inactivity): %s", cause)
+	default:
+		return fmt.Sprintf("Could not poll interactions: %s; polling keeps trying", cause)
+	}
+}
+
+// renewalFailureLine renders the line for a failed session renewal. The server
+// URL is printed redacted: it may carry userinfo, and the log line must not.
+func (c *Client) renewalFailureLine(err error) string {
+	return fmt.Sprintf("Could not renew the session with %s: %s; keep-alive keeps trying",
+		c.serverURL.Redacted(), c.redactSessionValues(err.Error()))
+}
+
 // redactSessionValues removes the session credentials from a message before it
 // reaches a log. The poll request carries the correlation id and the secret key
 // in its query string, and a transport error quotes the URL it failed on, so
 // logging the error as it comes writes the secret somewhere it does not belong.
 func (c *Client) redactSessionValues(message string) string {
-	for _, value := range []string{c.secretKey, c.correlationID} {
+	for _, value := range []string{c.secretKey, c.correlationID, c.token} {
 		if value != "" {
 			message = strings.ReplaceAll(message, value, "[redacted]")
 		}
