@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -64,6 +65,27 @@ ns2.oast.fun.	3600	IN	A	1.2.3.4
 `
 
 // generateRSAKeyPair returns a test RSA private key and its base64-encoded public PEM.
+
+// waitFor polls cond until it holds or the deadline passes.
+//
+// A fixed time.Sleep against a short EvictionTTL races the scheduler: on a
+// loaded machine the expiry, or the cache's asynchronous removal callback, has
+// not run yet when the assertion does, and the test fails on an implementation
+// that is right. Polling waits exactly as long as the work takes.
+func waitFor(t *testing.T, timeout time.Duration, cond func() bool, format string, args ...any) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if cond() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf(format, args...)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func generateRSAKeyPair(t *testing.T) (*rsa.PrivateKey, string) {
 	t.Helper()
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -337,8 +359,11 @@ func TestStaleDataCleanupOnReRegistration(t *testing.T) {
 		_ = os.RemoveAll(tmpDir)
 	}()
 
-	// Use a very short eviction TTL so the cache entry gets evicted quickly
-	db, err := New(&Options{EvictionTTL: 100 * time.Millisecond, DbPath: tmpDir})
+	// The eviction itself is what TestCacheEvictionCleansLevelDB covers. Here it
+	// is the cleanup on re-registration, so the entry is evicted explicitly and
+	// the TTL is long enough that the second registration cannot expire mid-test
+	// on a loaded machine.
+	db, err := New(&Options{EvictionTTL: time.Minute, DbPath: tmpDir})
 	require.NoError(t, err)
 	defer func() {
 		_ = db.Close()
@@ -365,12 +390,24 @@ func TestStaleDataCleanupOnReRegistration(t *testing.T) {
 	err = db.AddInteraction(correlationID, data1)
 	require.NoError(t, err)
 
-	// Wait for cache eviction
-	time.Sleep(200 * time.Millisecond)
+	db.cache.Invalidate(correlationID)
 
 	// Verify cache entry is evicted
-	_, found := db.cache.GetIfPresent(correlationID)
-	require.False(t, found, "cache entry should be evicted")
+	waitFor(t, 10*time.Second, func() bool {
+		_, found := db.cache.GetIfPresent(correlationID)
+		return !found
+	}, "cache entry should be evicted")
+
+	// The invalidation's removal callback drops the synchronous registration
+	// record too, and it runs asynchronously: re-registering before it lands is
+	// rejected as a duplicate, because the id still looks taken. Wait for the
+	// record to go rather than racing the callback.
+	waitFor(t, 10*time.Second, func() bool {
+		db.registeredMu.Lock()
+		defer db.registeredMu.Unlock()
+		_, taken := db.registered[correlationID]
+		return !taken
+	}, "the registration record should be dropped with the cache entry")
 
 	// Re-register with the same correlation ID (simulates session restore)
 	// This generates a NEW AES key K2
@@ -419,7 +456,10 @@ func TestCacheEvictionCleansLevelDB(t *testing.T) {
 		_ = os.RemoveAll(tmpDir)
 	}()
 
-	db, err := New(&Options{EvictionTTL: 100 * time.Millisecond, DbPath: tmpDir})
+	// A fixed TTL, not the default expire-after-access: probing the entry would
+	// refresh a sliding TTL and keep it alive, which is what made this test
+	// depend on how often it looked rather than on the clock.
+	db, err := New(&Options{EvictionTTL: 100 * time.Millisecond, EvictionStrategy: EvictionStrategyFixed, DbPath: tmpDir})
 	require.NoError(t, err)
 	defer func() {
 		_ = db.Close()
@@ -450,17 +490,18 @@ func TestCacheEvictionCleansLevelDB(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, raw)
 
-	// Wait for cache eviction
-	time.Sleep(200 * time.Millisecond)
+	// GetIfPresent triggers the lazy eviction, and polling it waits for the TTL
+	// to actually pass instead of assuming it did.
+	waitFor(t, 10*time.Second, func() bool {
+		_, found := db.cache.GetIfPresent(correlationID)
+		return !found
+	}, "cache entry should be evicted")
 
-	// Force cache cleanup (GetIfPresent triggers lazy eviction)
-	db.cache.GetIfPresent(correlationID)
-	// Small delay for async eviction callback
-	time.Sleep(50 * time.Millisecond)
-
-	// LevelDB entry should be cleaned up by onCacheRemoval
-	_, err = db.db.Get([]byte(correlationID), nil)
-	require.Error(t, err, "LevelDB entry should be deleted after cache eviction")
+	// The removal callback deletes the LevelDB entry asynchronously.
+	waitFor(t, 10*time.Second, func() bool {
+		_, getErr := db.db.Get([]byte(correlationID), nil)
+		return getErr != nil
+	}, "LevelDB entry should be deleted after cache eviction")
 }
 
 // TestOnRemovalSessionTracking verifies that the OnRemoval callback fires
@@ -528,4 +569,151 @@ func TestOnRemovalSessionTracking(t *testing.T) {
 		}
 	}()
 	waitRemoval("TTL eviction")
+}
+
+// A registration that has returned but whose cache insertion is still queued at
+// capacity must still be usable: the synchronous registration record answers for
+// the cache miss instead of reporting the id as unknown.
+func TestCorrelationDataFallsBackToRegistered(t *testing.T) {
+	db, err := New(&Options{DbPath: t.TempDir()})
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	data := &CorrelationData{SecretKey: "secret"}
+	db.registeredMu.Lock()
+	db.registered["queued"] = &registeredEntry{data: data, at: time.Now()}
+	db.registeredMu.Unlock()
+
+	got, found, wrongType := db.correlationData("queued")
+	require.True(t, found, "a registration that returned must be found even while its insert is queued")
+	require.False(t, wrongType)
+	require.Same(t, data, got)
+
+	// an id nobody registered is still unknown
+	_, found, wrongType = db.correlationData("never-registered")
+	require.False(t, found)
+	require.False(t, wrongType)
+
+	// a cache entry of another type is a broken entry, not a missing one
+	db.cache.Put("other", "not correlation data")
+	_, found, wrongType = db.correlationData("other")
+	require.False(t, found)
+	require.True(t, wrongType)
+}
+
+// An interaction that arrives right after a registration is accepted, not
+// reported as an unknown correlation id.
+func TestAddInteractionRightAfterRegistration(t *testing.T) {
+	db, err := New(&Options{EvictionTTL: time.Minute, DbPath: t.TempDir()})
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	for i := range 20 {
+		correlationID := xid.New().String()
+		_, pubKey := generateRSAKeyPair(t)
+		require.NoError(t, db.SetIDPublicKey(correlationID, uuid.New().String(), pubKey))
+		require.NoError(t, db.AddInteraction(correlationID, []byte(`{"protocol":"dns"}`)),
+			"interaction %d: an interaction for a registration that just returned must be stored", i)
+	}
+}
+
+// The fallback answers for a registration whose cache insert is still queued,
+// not for one that has expired and is waiting for its removal callback.
+func TestCorrelationDataDoesNotReviveAnExpiredRegistration(t *testing.T) {
+	db, err := New(&Options{EvictionTTL: 20 * time.Millisecond, DbPath: t.TempDir()})
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	data := &CorrelationData{SecretKey: "secret"}
+	db.registeredMu.Lock()
+	db.registered["expired"] = &registeredEntry{data: data, at: time.Now().Add(-time.Second)}
+	db.registeredMu.Unlock()
+
+	_, found, wrongType := db.correlationData("expired")
+	require.False(t, found, "an expired registration must not be answered for")
+	require.False(t, wrongType)
+
+	require.ErrorIs(t, db.AddInteraction("expired", []byte(`{"protocol":"dns"}`)), ErrCorrelationIdNotFound)
+}
+
+// A successful RemoveID drops the synchronous registration record, so a queued
+// cache insert cannot leave the id answerable after the removal.
+func TestRemoveIDDropsTheRegistrationRecord(t *testing.T) {
+	db, err := New(&Options{EvictionTTL: time.Minute, DbPath: t.TempDir()})
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	secret := uuid.New().String()
+	correlationID := xid.New().String()
+	_, pubKey := generateRSAKeyPair(t)
+	require.NoError(t, db.SetIDPublicKey(correlationID, secret, pubKey))
+
+	require.NoError(t, db.RemoveID(correlationID, secret))
+
+	_, found, _ := db.correlationData(correlationID)
+	require.False(t, found, "a removed id must not be answered for")
+	require.ErrorIs(t, db.AddInteraction(correlationID, []byte(`{"protocol":"dns"}`)), ErrCorrelationIdNotFound)
+	require.ErrorIs(t, db.RemoveID(correlationID, secret), ErrCorrelationIdNotFound)
+}
+
+// RemoveID releases the id but keeps it reserved until the cache reports the
+// removal: accepting a registration into the invalidated slot would let the
+// queued removal delete the replacement and its interactions.
+func TestRemovedRegistrationStaysReserved(t *testing.T) {
+	db, err := New(&Options{EvictionTTL: 20 * time.Millisecond, DbPath: t.TempDir()})
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	data := &CorrelationData{SecretKey: "secret"}
+	db.registeredMu.Lock()
+	// the state RemoveID leaves behind: released, but the cache removal is queued
+	db.registered["removed"] = &registeredEntry{data: data, at: time.Now().Add(-time.Second), removed: true}
+	db.registeredMu.Unlock()
+
+	_, found, _ := db.correlationData("removed")
+	require.False(t, found, "a removed id must not be answered for")
+
+	_, pubKey := generateRSAKeyPair(t)
+	err = db.SetIDPublicKey("removed", uuid.New().String(), pubKey)
+	require.ErrorContains(t, err, "already exists",
+		"the id stays reserved until the cache reports the removal, however old the record is")
+}
+
+// A replacement that was accepted and then cancelled must be accounted for: the
+// server counted it as a session when SetIDPublicKey returned.
+func TestCancelReplacementAccountsForTheSession(t *testing.T) {
+	var removals atomic.Int64
+	db, err := New(&Options{EvictionTTL: time.Minute, DbPath: t.TempDir(), OnRemoval: func() { removals.Add(1) }})
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	db.cancelReplacement(&CorrelationData{SecretKey: "secret"})
+	require.Equal(t, int64(1), removals.Load(), "a cancelled client session must be accounted for")
+
+	// token and domain entries are not sessions
+	db.cancelReplacement(&CorrelationData{})
+	require.Equal(t, int64(1), removals.Load())
+}
+
+// A registration whose stale-data cleanup fails must not publish over the
+// predecessor's bytes: the replacement could not decrypt what it appended to.
+func TestSetIDPublicKeyReportsStaleCleanupFailure(t *testing.T) {
+	db, err := New(&Options{EvictionTTL: 10 * time.Millisecond, DbPath: t.TempDir()})
+	require.NoError(t, err)
+
+	secret := uuid.New().String()
+	correlationID := xid.New().String()
+	_, pubKey := generateRSAKeyPair(t)
+	require.NoError(t, db.SetIDPublicKey(correlationID, secret, pubKey))
+
+	// let the first registration age out, so the second is a re-registration and
+	// reaches the stale-data cleanup
+	time.Sleep(30 * time.Millisecond)
+
+	// the store can no longer write, so the cleanup of the previous data fails
+	require.NoError(t, db.db.Close())
+
+	_, pubKey2 := generateRSAKeyPair(t)
+	err = db.SetIDPublicKey(correlationID, secret, pubKey2)
+	require.ErrorContains(t, err, "could not clear stale event data")
 }

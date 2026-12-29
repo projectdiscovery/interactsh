@@ -120,16 +120,14 @@ func (s *StorageDB) onCacheRemoval(key cache.Key, value cache.Value) {
 		}
 		// The handoff from pendingReReg to registered stays inside
 		// registeredMu so a concurrent SetIDPublicKey either sees the id as
-		// taken or publishes first; it can never slip into the gap.
+		// taken or publishes first; it can never slip into the gap. The
+		// replacement stays in pendingReReg until the predecessor's disk
+		// records are gone: publishing it first would let an interaction be
+		// written for it and then removed by the cleanup below.
 		s.pendingMu.Lock()
 		data, pending := s.pendingReReg[k]
-		delete(s.pendingReReg, k)
 		s.pendingMu.Unlock()
 		if pending {
-			// The expired entry is really gone now; publishing the
-			// replacement earlier would have reused the doomed slot.
-			s.registered[k] = &registeredEntry{data: data, at: time.Now()}
-			s.publishing[k] = struct{}{}
 			replacement = data
 		}
 		s.registeredMu.Unlock()
@@ -138,13 +136,30 @@ func (s *StorageDB) onCacheRemoval(key cache.Key, value cache.Value) {
 		_ = s.db.Delete([]byte(k), &opt.WriteOptions{})
 		s.deleteSharedRecords(k)
 	}
+	// The predecessor's disk records are gone, so the replacement can take the
+	// id - unless it was cancelled while the cleanup ran, in which case it must
+	// stay gone. Never Put from the cache's event worker: the events channel
+	// (64 entries) can fill under polling load and a blocked send would deadlock
+	// the worker. The expired entry is out of the store, so a detached Put lands
+	// on a fresh slot.
+	publish := false
 	if replacement != nil {
-		// Publish only after the predecessor's disk cleanup: an interaction
-		// written for the replacement must not be removed by it. Never Put
-		// from the cache's event worker either: the events channel (64
-		// entries) can fill under polling load and a blocked send would
-		// deadlock the worker. The expired entry is out of the store, so a
-		// detached Put lands on a fresh slot.
+		s.registeredMu.Lock()
+		s.pendingMu.Lock()
+		current, stillPending := s.pendingReReg[k]
+		publish = stillPending && current == replacement
+		if publish {
+			delete(s.pendingReReg, k)
+			s.registered[k] = &registeredEntry{data: replacement, at: time.Now()}
+			s.publishing[k] = struct{}{}
+		}
+		s.pendingMu.Unlock()
+		s.registeredMu.Unlock()
+	}
+	if replacement != nil && !publish {
+		s.cancelReplacement(replacement)
+	}
+	if publish {
 		go func() {
 			s.cache.Put(k, replacement)
 			s.registeredMu.Lock()
@@ -162,6 +177,16 @@ func (s *StorageDB) onCacheRemoval(key cache.Key, value cache.Value) {
 	}
 	if s.Options.OnEviction != nil {
 		s.Options.OnEviction(k, cd)
+	}
+}
+
+// cancelReplacement accounts for a replacement registration that was accepted
+// but never published, because the id was removed while its predecessor's
+// cleanup ran. The server counted it as a session when SetIDPublicKey returned,
+// so the count has to come down here or it stays up for good.
+func (s *StorageDB) cancelReplacement(replacement *CorrelationData) {
+	if s.Options.OnRemoval != nil && replacement != nil && replacement.SecretKey != "" {
+		s.Options.OnRemoval()
 	}
 }
 
@@ -188,6 +213,46 @@ func (s *StorageDB) GetCacheMetrics() (*CacheMetrics, error) {
 type registeredEntry struct {
 	data *CorrelationData
 	at   time.Time
+	// removed marks an id RemoveID has released: the cache's removal is still
+	// queued, so the id stays reserved (and unusable) until the removal
+	// callback drops this record. Accepting a new registration before then
+	// would put it in the invalidated slot, and the queued removal would delete
+	// the replacement and its stored interactions.
+	removed bool
+}
+
+// correlationData returns the registration data recorded for an id. A cache miss
+// is not proof that the id is unknown: the cache does not make a new entry
+// visible synchronously when it is at capacity (the insertion is queued for its
+// policy worker), so a registration that has just returned can still be missing
+// from it. registered is the synchronous record of the same value and answers
+// for a cache miss.
+//
+// wrongType reports that the cache holds a value of another type for the id,
+// which is a broken entry rather than a missing one.
+func (s *StorageDB) correlationData(id string) (data *CorrelationData, found, wrongType bool) {
+	if item, ok := s.cache.GetIfPresent(id); ok {
+		value, isCorrelation := item.(*CorrelationData)
+		if !isCorrelation {
+			return nil, false, true
+		}
+		return value, true, false
+	}
+	s.registeredMu.Lock()
+	defer s.registeredMu.Unlock()
+	if entry, ok := s.registered[id]; ok {
+		if entry.removed {
+			return nil, false, false
+		}
+		// An entry old enough to have expired is on its way out: the removal
+		// callback has not run yet, and answering for it would revive a session
+		// the store has already dropped.
+		if s.Options.EvictionTTL > 0 && time.Since(entry.at) > s.Options.EvictionTTL {
+			return nil, false, false
+		}
+		return entry.data, true, false
+	}
+	return nil, false, false
 }
 
 // SetIDPublicKey sets the correlation ID and publicKey into the cache for further operations.
@@ -203,7 +268,7 @@ func (s *StorageDB) SetIDPublicKey(correlationID, secretKey, publicKey string) e
 	// does not prove the id is free.
 	s.registeredMu.Lock()
 	entry, taken := s.registered[correlationID]
-	stale := taken && s.Options.EvictionTTL > 0 && time.Since(entry.at) > s.Options.EvictionTTL
+	stale := taken && !entry.removed && s.Options.EvictionTTL > 0 && time.Since(entry.at) > s.Options.EvictionTTL
 	if _, inflight := s.publishing[correlationID]; inflight {
 		// The replacement is recorded but not yet in the cache; an id that
 		// was never published cannot be expired, and a second registration
@@ -246,7 +311,13 @@ func (s *StorageDB) SetIDPublicKey(correlationID, secretKey, publicKey string) e
 	// and session restore). Old data would be encrypted with a different AES key
 	// and cause decryption failures on the client.
 	if s.Options.UseDisk() {
-		_ = s.db.Delete([]byte(correlationID), nil)
+		// If this and the predecessor's cleanup both fail, the replacement would
+		// publish over the predecessor's bytes, and every interaction written for
+		// it would be ciphertext it cannot decrypt. Fail the registration instead;
+		// a later attempt can retry the cleanup.
+		if err := s.db.Delete([]byte(correlationID), nil); err != nil {
+			return errors.Wrap(err, "could not clear stale event data")
+		}
 	}
 	if stale {
 		// The expired cache entry's removal is queued but has not run; hand
@@ -286,13 +357,12 @@ func (s *StorageDB) AddInteraction(correlationID string, data []byte) error {
 		return nil
 	}
 
-	item, found := s.cache.GetIfPresent(correlationID)
+	value, found, wrongType := s.correlationData(correlationID)
+	if wrongType {
+		return errors.New("invalid correlation-id cache value found")
+	}
 	if !found {
 		return ErrCorrelationIdNotFound
-	}
-	value, ok := item.(*CorrelationData)
-	if !ok {
-		return errors.New("invalid correlation-id cache value found")
 	}
 
 	if s.Options.UseDisk() {
@@ -335,13 +405,12 @@ func (s *StorageDB) AddInteractionWithId(id string, data []byte) error {
 		return nil
 	}
 
-	item, ok := s.cache.GetIfPresent(id)
-	if !ok {
-		return ErrCorrelationIdNotFound
-	}
-	value, ok := item.(*CorrelationData)
-	if !ok {
+	value, found, wrongType := s.correlationData(id)
+	if wrongType {
 		return errors.New("invalid correlation-id cache value found")
+	}
+	if !found {
+		return ErrCorrelationIdNotFound
 	}
 
 	if s.Options.UseDisk() {
@@ -377,13 +446,12 @@ func (s *StorageDB) AddInteractionWithId(id string, data []byte) error {
 // GetInteractions returns the interactions for a correlationID and removes
 // it from the storage. It also returns AES Encrypted Key for the IDs.
 func (s *StorageDB) GetInteractions(correlationID, secret string) ([]string, string, error) {
-	item, ok := s.cache.GetIfPresent(correlationID)
-	if !ok {
-		return nil, "", ErrCorrelationIdNotFound
-	}
-	value, ok := item.(*CorrelationData)
-	if !ok {
+	value, found, wrongType := s.correlationData(correlationID)
+	if wrongType {
 		return nil, "", errors.New("invalid correlation-id cache value found")
+	}
+	if !found {
+		return nil, "", ErrCorrelationIdNotFound
 	}
 	if !secretMatches(value.SecretKey, secret) {
 		return nil, "", errors.New("invalid secret key passed for user")
@@ -394,13 +462,12 @@ func (s *StorageDB) GetInteractions(correlationID, secret string) ([]string, str
 
 // GetInteractions returns the interactions for a id and empty the cache
 func (s *StorageDB) GetInteractionsWithId(id string) ([]string, error) {
-	item, ok := s.cache.GetIfPresent(id)
-	if !ok {
-		return nil, errors.New("could not get id from cache")
-	}
-	value, ok := item.(*CorrelationData)
-	if !ok {
+	value, found, wrongType := s.correlationData(id)
+	if wrongType {
 		return nil, errors.New("invalid id cache value found")
+	}
+	if !found {
+		return nil, errors.New("could not get id from cache")
 	}
 
 	value.Lock()
@@ -417,13 +484,12 @@ func (s *StorageDB) GetInteractionsWithId(id string) ([]string, error) {
 // GetInteractionsWithIdForConsumer returns unseen interactions for a consumer
 // using per-consumer read positions.
 func (s *StorageDB) GetInteractionsWithIdForConsumer(id, consumerID string) ([]string, error) {
-	item, ok := s.cache.GetIfPresent(id)
-	if !ok {
-		return nil, errors.New("could not get id from cache")
-	}
-	value, ok := item.(*CorrelationData)
-	if !ok {
+	value, found, wrongType := s.correlationData(id)
+	if wrongType {
 		return nil, errors.New("invalid id cache value found")
+	}
+	if !found {
+		return nil, errors.New("could not get id from cache")
 	}
 
 	value.Lock()
@@ -458,12 +524,8 @@ func (s *StorageDB) GetInteractionsWithIdForConsumer(id, consumerID string) ([]s
 
 // RemoveConsumer removes a consumer's read position and compacts consumed data.
 func (s *StorageDB) RemoveConsumer(id, consumerID string) error {
-	item, ok := s.cache.GetIfPresent(id)
-	if !ok {
-		return nil
-	}
-	value, ok := item.(*CorrelationData)
-	if !ok {
+	value, found, wrongType := s.correlationData(id)
+	if wrongType || !found {
 		return nil
 	}
 
@@ -637,13 +699,12 @@ func (s *StorageDB) deleteSharedRecords(id string) {
 
 // RemoveID removes data for a correlation ID and data related to it.
 func (s *StorageDB) RemoveID(correlationID, secret string) error {
-	item, ok := s.cache.GetIfPresent(correlationID)
-	if !ok {
-		return ErrCorrelationIdNotFound
-	}
-	value, ok := item.(*CorrelationData)
-	if !ok {
+	value, found, wrongType := s.correlationData(correlationID)
+	if wrongType {
 		return errors.New("invalid correlation-id cache value found")
+	}
+	if !found {
+		return ErrCorrelationIdNotFound
 	}
 	if !secretMatches(value.SecretKey, secret) {
 		return errors.New("invalid secret key passed for deregister")
@@ -652,6 +713,20 @@ func (s *StorageDB) RemoveID(correlationID, secret string) error {
 	value.Data = nil
 	value.Unlock()
 	s.cache.Invalidate(correlationID)
+	// Release the synchronous record, and only if it still holds this
+	// registration: Invalidate only marks an entry the cache already holds, so a
+	// queued insert would otherwise leave the id answerable after a successful
+	// removal. The record stays as a reservation until the removal callback
+	// drops it, so a new registration cannot take the invalidated slot and be
+	// deleted by the removal that is still queued.
+	s.registeredMu.Lock()
+	if cur, ok := s.registered[correlationID]; ok && cur.data == value {
+		cur.removed = true
+	}
+	s.registeredMu.Unlock()
+	s.pendingMu.Lock()
+	delete(s.pendingReReg, correlationID)
+	s.pendingMu.Unlock()
 
 	if s.Options.UseDisk() {
 		return s.db.Delete([]byte(correlationID), nil)
@@ -665,13 +740,12 @@ func (s *StorageDB) RemoveID(correlationID, secret string) error {
 // quota check and the commit are atomic with respect to concurrent uploads
 // against the same session.
 func (s *StorageDB) UpdateUploads(correlationID, secret string, fn func([]UploadedFile) ([]UploadedFile, error)) error {
-	item, ok := s.cache.GetIfPresent(correlationID)
-	if !ok {
-		return ErrCorrelationIdNotFound
-	}
-	value, ok := item.(*CorrelationData)
-	if !ok {
+	value, found, wrongType := s.correlationData(correlationID)
+	if wrongType {
 		return errors.New("invalid correlation-id cache value found")
+	}
+	if !found {
+		return ErrCorrelationIdNotFound
 	}
 	if !secretMatches(value.SecretKey, secret) {
 		return ErrInvalidSecretKey
@@ -691,12 +765,8 @@ func (s *StorageDB) UpdateUploads(correlationID, secret string, fn func([]Upload
 // required: this backs the file-serving path, where possession of the
 // correlation-id is the only credential.
 func (s *StorageDB) ListUploads(correlationID string) ([]UploadedFile, bool) {
-	item, ok := s.cache.GetIfPresent(correlationID)
-	if !ok {
-		return nil, false
-	}
-	value, ok := item.(*CorrelationData)
-	if !ok {
+	value, found, wrongType := s.correlationData(correlationID)
+	if wrongType || !found {
 		return nil, false
 	}
 	value.Lock()
@@ -712,12 +782,8 @@ func (s *StorageDB) ListUploads(correlationID string) ([]UploadedFile, bool) {
 
 // GetCacheItem returns an item as is, or ErrCorrelationIdNotFound on a miss.
 func (s *StorageDB) GetCacheItem(token string) (*CorrelationData, error) {
-	item, ok := s.cache.GetIfPresent(token)
-	if !ok {
-		return nil, ErrCorrelationIdNotFound
-	}
-	value, ok := item.(*CorrelationData)
-	if !ok {
+	value, found, wrongType := s.correlationData(token)
+	if wrongType || !found {
 		return nil, ErrCorrelationIdNotFound
 	}
 	return value, nil

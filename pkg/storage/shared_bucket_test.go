@@ -159,7 +159,9 @@ func TestSharedBucketIsBoundedBetweenPolls(t *testing.T) {
 // With disk storage, the records of a shared bucket must leave the disk with
 // the bucket.
 func TestSharedBucketEvictionCleansLevelDB(t *testing.T) {
-	store, err := New(&Options{EvictionTTL: 100 * time.Millisecond, DbPath: t.TempDir()})
+	// Fixed TTL: probing the bucket must not refresh a sliding one, or this test
+	// measures how often it looks instead of whether the eviction cleaned up.
+	store, err := New(&Options{EvictionTTL: 100 * time.Millisecond, EvictionStrategy: EvictionStrategyFixed, DbPath: t.TempDir()})
 	require.NoError(t, err)
 	defer store.Close() //nolint:errcheck
 
@@ -179,9 +181,13 @@ func TestSharedBucketEvictionCleansLevelDB(t *testing.T) {
 	}
 	require.Equal(t, 3, countRecords())
 
-	time.Sleep(200 * time.Millisecond)
-	store.cache.GetIfPresent("oast.test") // triggers the expiry
-	require.Eventually(t, func() bool { return countRecords() == 0 }, time.Second, 10*time.Millisecond)
+	// The probe is what triggers the expiry, so poll it: a fixed wait against a
+	// 100ms TTL is the flake, not the behaviour under test.
+	require.Eventually(t, func() bool {
+		_, found := store.cache.GetIfPresent("oast.test")
+		return !found
+	}, 10*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return countRecords() == 0 }, 10*time.Second, 10*time.Millisecond)
 }
 
 // If the byte count of a shared bucket ever disagrees with its records,
