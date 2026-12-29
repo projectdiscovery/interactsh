@@ -1,0 +1,230 @@
+package client
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/projectdiscovery/retryablehttp-go"
+	"github.com/stretchr/testify/require"
+
+	"github.com/projectdiscovery/interactsh/pkg/storage"
+	"github.com/projectdiscovery/interactsh/pkg/types"
+)
+
+// recordingLog collects the lines a pollFailures run produces.
+type recordingLog struct {
+	lines []string
+}
+
+func (l *recordingLog) logf(format string, args ...any) {
+	l.lines = append(l.lines, fmt.Sprintf(format, args...))
+}
+
+// A run of failures is one line, however many polls it holds, and the recovery
+// is one more. Every failed poll used to be dropped unless it was an
+// authentication or eviction error, and those were printed on every tick.
+func TestPollFailuresReportsOncePerRun(t *testing.T) {
+	log := &recordingLog{}
+	failures := &failureRun{
+		logf:     log.logf,
+		failure:  func(err error) string { return fmt.Sprintf("Could not poll interactions: %v", err) },
+		recovery: "Polling works again after %d failed attempt(s)",
+	}
+
+	for i := range 5 {
+		failures.failed(errors.New("connection refused"))
+		require.Len(t, log.lines, 1, "line %d: one line for the whole run", i)
+	}
+	require.Contains(t, log.lines[0], "Could not poll interactions")
+	require.Contains(t, log.lines[0], "connection refused")
+
+	failures.recovered()
+	require.Len(t, log.lines, 2)
+	require.Contains(t, log.lines[1], "Polling works again after 5 failed attempt(s)")
+
+	// a new run is reported again
+	failures.failed(errors.New("connection refused"))
+	require.Len(t, log.lines, 3)
+
+	// recovery without a failure says nothing
+	log = &recordingLog{}
+	failures = &failureRun{
+		logf:     log.logf,
+		failure:  func(err error) string { return fmt.Sprintf("Could not poll interactions: %v", err) },
+		recovery: "Polling works again after %d failed attempt(s)",
+	}
+	failures.recovered()
+	require.Empty(t, log.lines)
+
+	// a run with no recovery message ends quietly
+	log = &recordingLog{}
+	quiet := &failureRun{
+		logf:    log.logf,
+		failure: func(err error) string { return fmt.Sprintf("Could not renew the session: %v", err) },
+	}
+	quiet.failed(errors.New("connection refused"))
+	require.Len(t, log.lines, 1)
+	quiet.recovered()
+	require.Len(t, log.lines, 1, "no recovery line when the run has none")
+}
+
+// The two causes that were reported before keep their own words.
+func TestPollFailuresKeepsTheKnownCauses(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		err         error
+		want        string
+		keepsTrying bool
+	}{
+		// an evicted correlation id is not something the next poll can fix, so
+		// its message does not promise that polling keeps trying
+		{"auth", errAuth, "Could not authenticate to the server", true},
+		{"evicted", storage.ErrCorrelationIdNotFound, "The correlation id was not found (probably evicted due to inactivity)", false},
+		{"other", errors.New("boom"), "Could not poll interactions", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			log := &recordingLog{}
+			failures := &failureRun{logf: log.logf, failure: pollFailureLine}
+			failures.failed(tt.err)
+			require.Len(t, log.lines, 1)
+			require.Contains(t, log.lines[0], tt.want)
+			require.Equal(t, tt.keepsTrying, strings.Contains(log.lines[0], "polling keeps trying"))
+		})
+	}
+}
+
+// End to end: a server that answers 500 is reported once, and its recovery once,
+// however many polls happen in between.
+func TestStartPollingReportsOutageAndRecoveryOnce(t *testing.T) {
+	var failing atomic.Bool
+	failing.Store(true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failing.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("upstream is down"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":null}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+
+	log := &captureWriter{}
+	c := &Client{
+		serverURL:     u,
+		correlationID: "cid",
+		secretKey:     "sec",
+		httpClient:    retryablehttp.NewClient(retryablehttp.Options{RetryMax: 0}),
+		logger:        testLogger(log),
+	}
+
+	var interactions atomic.Int64
+	require.NoError(t, c.StartPolling(5*time.Millisecond, func(*types.Interaction) { interactions.Add(1) }))
+	t.Cleanup(func() { _ = c.StopPolling() })
+
+	require.Eventually(t, func() bool {
+		return failingLines(log.String()) > 0
+	}, 2*time.Second, 5*time.Millisecond, "a failed poll must be reported")
+	time.Sleep(60 * time.Millisecond) // many more failed polls
+	require.Equal(t, 1, failingLines(log.String()), "one line for the whole outage: %s", log.String())
+
+	failing.Store(false)
+	require.Eventually(t, func() bool {
+		return recoveryLines(log.String()) == 1
+	}, 2*time.Second, 5*time.Millisecond, "the recovery must be reported once: %s", log.String())
+	time.Sleep(60 * time.Millisecond) // many more good polls
+	require.Equal(t, 1, recoveryLines(log.String()), "one line for the recovery: %s", log.String())
+	require.Equal(t, 1, failingLines(log.String()))
+}
+
+// failingLines counts the outage lines in captured log output.
+func failingLines(out string) int {
+	return strings.Count(out, "Could not poll interactions")
+}
+
+// recoveryLines counts the recovery lines in captured log output.
+func recoveryLines(out string) int {
+	return strings.Count(out, "Polling works again after")
+}
+
+// pollFailureLine is the polling failure text, the same one StartPolling uses.
+func pollFailureLine(err error) string {
+	switch {
+	case errors.Is(err, errAuth):
+		return fmt.Sprintf("Could not authenticate to the server: %v; polling keeps trying", err)
+	case errors.Is(err, storage.ErrCorrelationIdNotFound):
+		return fmt.Sprintf("The correlation id was not found (probably evicted due to inactivity): %v", err)
+	default:
+		return fmt.Sprintf("Could not poll interactions: %v; polling keeps trying", err)
+	}
+}
+
+// A keep-alive attempt that cannot reach the server is reported once, and an
+// attempt the server answers (even with an error) is not reported at all: the
+// session is still alive and the rejection is expected.
+func TestKeepAliveReportsUnreachableServerOnce(t *testing.T) {
+	var (
+		rejecting   atomic.Bool
+		unreachable atomic.Bool
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/register" && unreachable.Load() {
+			// drop the connection without answering: the attempt never reaches
+			// the server, which is what an outage looks like from here
+			if hijacker, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hijacker.Hijack(); err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if rejecting.Load() && r.URL.Path == "/register" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(&types.RegisterResponse{Message: "registration successful"})
+	}))
+
+	log := &captureWriter{}
+	c, err := New(&Options{
+		ServerURL:           ts.URL,
+		DisableHTTPFallback: true,
+		KeepAliveInterval:   10 * time.Millisecond,
+		Logger:              testLogger(log),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+
+	// the server answers with an error: reached, so nothing is reported
+	rejecting.Store(true)
+	time.Sleep(80 * time.Millisecond)
+	require.Zero(t, renewalLines(log.String()), "a rejection is not a failure to reach the server: %s", log.String())
+
+	// the server stops answering: reported once however many attempts
+	unreachable.Store(true)
+	require.Eventually(t, func() bool {
+		return renewalLines(log.String()) > 0
+	}, 2*time.Second, 5*time.Millisecond, "an unreachable server must be reported")
+	time.Sleep(80 * time.Millisecond)
+	require.Equal(t, 1, renewalLines(log.String()), "one line for the whole outage: %s", log.String())
+}
+
+// renewalLines counts the keep-alive outage lines in captured log output.
+func renewalLines(out string) int {
+	return strings.Count(out, "Could not renew the session")
+}
