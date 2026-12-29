@@ -35,6 +35,14 @@ type Options struct {
 	// receives the evicted data so callers can release resources keyed off it.
 	// It runs on the cache's single event goroutine and must not block.
 	OnEviction func(correlationID string, data *CorrelationData)
+	// OnEvictionDone, when set, is called right after OnEviction for the same
+	// id and returns a channel that is closed once that eviction's cleanup has
+	// actually finished. A replacement that re-registered the id is held, and
+	// unusable, until then: the resources cleaned up on eviction are keyed by
+	// the correlation-id, so publishing first would let the replacement write
+	// into them and lose the writes to the cleanup. Return nil when the cleanup
+	// started by OnEviction is already complete.
+	OnEvictionDone func(correlationID string) <-chan struct{}
 }
 
 func (options *Options) UseDisk() bool {

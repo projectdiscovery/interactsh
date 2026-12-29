@@ -42,6 +42,12 @@ const (
 	// maxSweepInterval caps how long the janitor sleeps regardless of TTL.
 	maxSweepInterval = 10 * time.Minute
 	minSweepInterval = 1 * time.Minute
+
+	// removalAttempts and removalRetryDelay bound how hard a directory removal
+	// is retried before its failure is logged. A file still held open by a
+	// scanner or an indexer is the usual reason, and it clears in milliseconds.
+	removalAttempts   = 3
+	removalRetryDelay = 20 * time.Millisecond
 )
 
 // uploadNameRe is a strict allowlist for uploaded file names. It is applied
@@ -120,10 +126,47 @@ type UploadStore struct {
 
 	totalBytes atomic.Int64
 
-	deleteCh chan string
+	deleteCh chan deleteRequest
 	closeCh  chan struct{}
 	closeWG  sync.WaitGroup
 	closeAt  sync.Once
+	// closeMu guards closed, which admits work onto closeWG: without it a
+	// removal accepted just as Close starts could be added to the WaitGroup
+	// after Wait has already returned, and would run against a closed rootFS.
+	closeMu sync.Mutex
+	closed  bool
+
+	// removeAll is the directory deletion itself, kept as a field so a test can
+	// force the failure path without leaning on filesystem permissions.
+	removeAll func(dir string) error
+
+	// overflow carries removals that found the delete queue full, and
+	// overflowWake has one slot to say there is work. One worker drains them:
+	// removals are serialized by removeMu anyway, so a goroutine per evicted id
+	// would grow with the cache rather than with the work.
+	overflowMu   sync.Mutex
+	overflow     []deleteRequest
+	overflowWake chan struct{}
+
+	// removeMu serializes directory removals. Two of them for the same id -
+	// the deregister handler's and the deleter's, or an overflow goroutine's -
+	// would each read the directory's size before either deletion finished and
+	// then subtract it twice, leaving totalBytes below what is on disk.
+	removeMu sync.Mutex
+
+	// removing holds the completion signal of every queued directory removal,
+	// so a caller that has to know when the directory is really gone - the
+	// storage layer, before it lets a replacement use the id again - can wait
+	// for it instead of guessing.
+	removingMu sync.Mutex
+	removing   map[string]chan struct{}
+}
+
+// deleteRequest is one queued session-directory removal. done is closed once the
+// directory is gone.
+type deleteRequest struct {
+	correlationID string
+	done          chan struct{}
 }
 
 // NewUploadStore prepares the upload root and returns a store. It does not
@@ -178,7 +221,10 @@ func NewUploadStore(options *Options) (*UploadStore, error) {
 		maxTotal:            options.UploadMaxTotalSize,
 		ttl:                 options.UploadTTL,
 		correlationIDLength: options.CorrelationIdLength,
-		deleteCh:            make(chan string, deleteQueueSize),
+		deleteCh:            make(chan deleteRequest, deleteQueueSize),
+		removing:            make(map[string]chan struct{}),
+		overflowWake:        make(chan struct{}, 1),
+		removeAll:           rootFS.RemoveAll,
 		closeCh:             make(chan struct{}),
 	}
 
@@ -223,14 +269,20 @@ func (s *UploadStore) MaxFiles() int { return s.maxFiles }
 
 // Start launches the deleter and janitor goroutines.
 func (s *UploadStore) Start() {
-	s.closeWG.Add(2)
+	s.closeWG.Add(3)
 	go s.runDeleter()
+	go s.runOverflowWorker()
 	go s.runJanitor()
 }
 
 // Close stops the background goroutines and releases the rooted handle.
 func (s *UploadStore) Close() error {
-	s.closeAt.Do(func() { close(s.closeCh) })
+	s.closeAt.Do(func() {
+		s.closeMu.Lock()
+		s.closed = true
+		s.closeMu.Unlock()
+		close(s.closeCh)
+	})
 	s.closeWG.Wait()
 	return s.rootFS.Close()
 }
@@ -447,28 +499,172 @@ func (s *UploadStore) Open(correlationID, name string) (*os.File, os.FileInfo, e
 
 // RemoveSession queues a session's directory for deletion. It is safe to call
 // from the storage cache's event goroutine: the send is non-blocking, so
-// filesystem latency can never back-pressure cache maintenance. A dropped
-// request is collected by the janitor instead.
+// filesystem latency can never back-pressure cache maintenance.
 func (s *UploadStore) RemoveSession(correlationID string) {
+	s.queueRemoval(correlationID)
+}
+
+// SessionRemovalDone returns a channel that is closed once the directory queued
+// by the last RemoveSession for this id has been removed - retried, and logged
+// with its consequence if it cannot be. It returns an already-closed channel
+// when no removal is outstanding, so a caller can always wait on it, and the
+// signal always closes: a removal that cannot succeed must not strand the id.
+//
+// This is what lets the storage layer hold a replacement that re-registered an
+// evicted id until the predecessor's files are really removed: the directory is
+// keyed by the id, so a replacement that wrote first would lose the writes to
+// the deletion.
+func (s *UploadStore) SessionRemovalDone(correlationID string) <-chan struct{} {
+	s.removingMu.Lock()
+	defer s.removingMu.Unlock()
+	if done, ok := s.removing[correlationID]; ok {
+		return done
+	}
+	return closedSignal()
+}
+
+// queueRemoval queues one directory removal and returns the signal for its
+// completion. A removal already queued for the same id is reused: the directory
+// goes away once, and both callers wait for that.
+func (s *UploadStore) queueRemoval(correlationID string) chan struct{} {
 	if s.sessionPath(correlationID) == "" {
-		return
+		return closedSignal()
+	}
+	s.removingMu.Lock()
+	if done, ok := s.removing[correlationID]; ok {
+		s.removingMu.Unlock()
+		return done
+	}
+	done := make(chan struct{})
+	s.removing[correlationID] = done
+	s.removingMu.Unlock()
+
+	// The send happens under closeMu, the lock Close takes before it closes
+	// closeCh: either the request lands in the queue before the drain starts,
+	// or shutdown is already under way and the request is declined here. A
+	// request accepted after the deleter had drained would sit in the channel
+	// forever with nothing to close its signal.
+	s.closeMu.Lock()
+	if s.closed {
+		s.closeMu.Unlock()
+		// Shutdown has begun and the store is going away; nothing is left to
+		// remove this for, and the signal must still close.
+		s.finishRemoval(correlationID)
+		return done
 	}
 	select {
-	case s.deleteCh <- correlationID:
+	case s.deleteCh <- deleteRequest{correlationID: correlationID, done: done}:
+		s.closeMu.Unlock()
 	default:
-		gologger.Debug().Msgf("Upload delete queue full, leaving %s to the janitor\n", correlationID)
+		// The queue is full. The janitor would collect the directory later, but
+		// a caller waiting on completion needs it gone now, so it goes to the
+		// overflow worker instead of blocking the caller. Admitted while closeMu
+		// is held, so Close cannot pass Wait before the worker has drained it.
+		gologger.Debug().Msgf("Upload delete queue full, queueing %s for direct removal\n", correlationID)
+		// Queued while closeMu is still held: otherwise Close could run in
+		// between, the worker could see an empty queue and exit, and this
+		// request would sit in overflow with nothing to answer it.
+		s.queueOverflow(deleteRequest{correlationID: correlationID, done: done})
+		s.closeMu.Unlock()
 	}
+	return done
+}
+
+// queueOverflow hands a removal to the overflow worker. The worker is already
+// on closeWG, so nothing is added per request.
+func (s *UploadStore) queueOverflow(req deleteRequest) {
+	s.overflowMu.Lock()
+	s.overflow = append(s.overflow, req)
+	s.overflowMu.Unlock()
+	select {
+	case s.overflowWake <- struct{}{}:
+	default:
+	}
+}
+
+// runOverflowWorker removes what the bounded delete queue could not take. It
+// drains on shutdown too, so a removal admitted before Close still finishes.
+func (s *UploadStore) runOverflowWorker() {
+	defer s.closeWG.Done()
+	for {
+		select {
+		case <-s.overflowWake:
+			s.drainOverflow()
+		case <-s.closeCh:
+			s.drainOverflow()
+			return
+		}
+	}
+}
+
+func (s *UploadStore) drainOverflow() {
+	for {
+		s.overflowMu.Lock()
+		if len(s.overflow) == 0 {
+			s.overflowMu.Unlock()
+			return
+		}
+		req := s.overflow[0]
+		// drop the consumed entry before reslicing: the backing array would
+		// otherwise hold its correlation id and completion channel for as long
+		// as the slice has room, which is a whole burst of ids kept alive while
+		// the worker is idle
+		s.overflow[0] = deleteRequest{}
+		s.overflow = s.overflow[1:]
+		if len(s.overflow) == 0 {
+			s.overflow = nil
+		}
+		s.overflowMu.Unlock()
+		s.removeSessionNow(req.correlationID)
+		s.finishRemoval(req.correlationID)
+	}
+}
+
+// finishRemoval closes the completion signal for an id whose directory is gone.
+func (s *UploadStore) finishRemoval(correlationID string) {
+	s.removingMu.Lock()
+	done, ok := s.removing[correlationID]
+	delete(s.removing, correlationID)
+	s.removingMu.Unlock()
+	if ok {
+		close(done)
+	}
+}
+
+func closedSignal() chan struct{} {
+	done := make(chan struct{})
+	close(done)
+	return done
 }
 
 // removeSessionNow deletes a session directory synchronously.
 func (s *UploadStore) removeSessionNow(correlationID string) {
+	s.removeMu.Lock()
+	defer s.removeMu.Unlock()
 	dir := s.sessionPath(correlationID)
 	if dir == "" {
 		return
 	}
 	freed := s.dirSize(dir)
-	if err := s.rootFS.RemoveAll(dir); err != nil {
-		gologger.Warning().Msgf("Could not remove upload directory for %s: %s\n", correlationID, err)
+	var err error
+	// A removal that fails leaves the predecessor's files exactly where a
+	// replacement for this id would write, so retry before giving up: a file
+	// still held open is the usual reason and it clears.
+	for attempt := 0; attempt < removalAttempts; attempt++ {
+		if err = s.removeAll(dir); err == nil {
+			break
+		}
+		if attempt+1 < removalAttempts {
+			time.Sleep(removalRetryDelay)
+		}
+	}
+	if err != nil {
+		// Report the consequence, not just the error: the directory is still
+		// there, so a session that reuses this id can see what it holds. The
+		// completion signal still closes - a permanent failure must not strand
+		// the id for good - but it is now visible.
+		gologger.Warning().Msgf("Could not remove upload directory for %s after %d attempts: %s; a session reusing this id may see its files\n",
+			correlationID, removalAttempts, err)
 		return
 	}
 	if freed > 0 {
@@ -480,14 +676,16 @@ func (s *UploadStore) runDeleter() {
 	defer s.closeWG.Done()
 	for {
 		select {
-		case id := <-s.deleteCh:
-			s.removeSessionNow(id)
+		case req := <-s.deleteCh:
+			s.removeSessionNow(req.correlationID)
+			s.finishRemoval(req.correlationID)
 		case <-s.closeCh:
 			// Drain whatever is already queued, then stop.
 			for {
 				select {
-				case id := <-s.deleteCh:
-					s.removeSessionNow(id)
+				case req := <-s.deleteCh:
+					s.removeSessionNow(req.correlationID)
+					s.finishRemoval(req.correlationID)
 				default:
 					return
 				}
@@ -579,7 +777,11 @@ func (s *UploadStore) purge() {
 
 // dirSize sums the regular files directly inside dir.
 func (s *UploadStore) dirSize(dir string) int64 {
-	entries, err := fs.ReadDir(s.rootFS.FS(), dir)
+	// The rooted filesystem takes slash-separated names on every platform, and
+	// filepath.Join produces backslashes on Windows: without this the read fails
+	// there and every removal and sweep releases nothing, leaving the quota
+	// counting bytes that are no longer on disk.
+	entries, err := fs.ReadDir(s.rootFS.FS(), filepath.ToSlash(dir))
 	if err != nil {
 		return 0
 	}
