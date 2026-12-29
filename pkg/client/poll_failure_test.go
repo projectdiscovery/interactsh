@@ -228,3 +228,99 @@ func TestKeepAliveReportsUnreachableServerOnce(t *testing.T) {
 func renewalLines(out string) int {
 	return strings.Count(out, "Could not renew the session")
 }
+
+// The poll request carries the correlation id and the secret key in its query,
+// and a transport error quotes the URL it failed on. The failure line must not
+// write the secret anywhere.
+func TestPollFailureLogKeepsTheSecretOut(t *testing.T) {
+	u, err := url.Parse("http://127.0.0.1:1")
+	require.NoError(t, err)
+
+	const secret = "s3cr3t-session-value"
+	log := &captureWriter{}
+	c := &Client{
+		serverURL:     u,
+		correlationID: "correlation-value",
+		secretKey:     secret,
+		httpClient:    retryablehttp.NewClient(retryablehttp.Options{RetryMax: 0}),
+		logger:        testLogger(log),
+	}
+
+	require.NoError(t, c.StartPolling(5*time.Millisecond, func(*types.Interaction) {}))
+	t.Cleanup(func() { _ = c.StopPolling() })
+
+	require.Eventually(t, func() bool {
+		return failingLines(log.String()) > 0
+	}, 2*time.Second, 5*time.Millisecond, "a transport failure must be reported: %s", log.String())
+
+	out := log.String()
+	require.NotContains(t, out, secret, "the session secret must never be logged: %s", out)
+	require.NotContains(t, out, "correlation-value", "the correlation id is a credential too: %s", out)
+	require.Contains(t, out, "[redacted]")
+}
+
+// A poll response that does not decode is reported once per run of failures,
+// not once per attempt plus once per run.
+func TestPollDecodeFailureReportedOnce(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("{not json"))
+	}))
+	t.Cleanup(srv.Close)
+
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+
+	log := &captureWriter{}
+	c := &Client{
+		serverURL:     u,
+		correlationID: "cid",
+		secretKey:     "sec",
+		httpClient:    retryablehttp.NewClient(retryablehttp.Options{RetryMax: 0}),
+		logger:        testLogger(log),
+	}
+
+	require.NoError(t, c.StartPolling(5*time.Millisecond, func(*types.Interaction) {}))
+	t.Cleanup(func() { _ = c.StopPolling() })
+
+	require.Eventually(t, func() bool {
+		return strings.Contains(log.String(), "could not decode the poll response")
+	}, 2*time.Second, 5*time.Millisecond, "the decode failure must be reported: %s", log.String())
+	time.Sleep(60 * time.Millisecond)
+
+	require.Equal(t, 1, strings.Count(log.String(), "could not decode the poll response"),
+		"one line for the whole run: %s", log.String())
+}
+
+// A renewal the server answers with 401 did not renew the session, so it must be
+// reported rather than closing the failure run as if it had worked.
+func TestKeepAliveReportsRejectedToken(t *testing.T) {
+	var unauthorized atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if unauthorized.Load() && r.URL.Path == "/register" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(&types.RegisterResponse{Message: "registration successful"})
+	}))
+	t.Cleanup(ts.Close)
+
+	log := &captureWriter{}
+	c, err := New(&Options{
+		ServerURL:           ts.URL,
+		DisableHTTPFallback: true,
+		KeepAliveInterval:   10 * time.Millisecond,
+		Logger:              testLogger(log),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+
+	unauthorized.Store(true)
+	require.Eventually(t, func() bool {
+		return renewalLines(log.String()) > 0
+	}, 2*time.Second, 5*time.Millisecond, "a rejected renewal must be reported: %s", log.String())
+	time.Sleep(60 * time.Millisecond)
+	require.Equal(t, 1, renewalLines(log.String()), "one line for the run: %s", log.String())
+	require.Contains(t, log.String(), "invalid token")
+}

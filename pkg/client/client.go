@@ -318,7 +318,8 @@ func New(options *Options) (*Client, error) {
 				client.logger.Error().Msgf(format+"\n", args...)
 			},
 			failure: func(err error) string {
-				return fmt.Sprintf("Could not renew the session with %s: %v; keep-alive keeps trying", client.serverURL, err)
+				return fmt.Sprintf("Could not renew the session with %s: %s; keep-alive keeps trying",
+					client.serverURL, client.redactSessionValues(err.Error()))
 			},
 		}
 		ticker := time.NewTicker(options.KeepAliveInterval)
@@ -533,13 +534,14 @@ func (c *Client) StartPolling(duration time.Duration, callback InteractionCallba
 			c.logger.Error().Msgf(format+"\n", args...)
 		},
 		failure: func(err error) string {
+			cause := c.redactSessionValues(err.Error())
 			switch {
 			case errkit.Is(err, errAuth):
-				return fmt.Sprintf("Could not authenticate to the server: %v; polling keeps trying", err)
+				return fmt.Sprintf("Could not authenticate to the server: %s; polling keeps trying", cause)
 			case errkit.Is(err, storage.ErrCorrelationIdNotFound):
-				return fmt.Sprintf("The correlation id was not found (probably evicted due to inactivity): %v", err)
+				return fmt.Sprintf("The correlation id was not found (probably evicted due to inactivity): %s", cause)
 			default:
-				return fmt.Sprintf("Could not poll interactions: %v; polling keeps trying", err)
+				return fmt.Sprintf("Could not poll interactions: %s; polling keeps trying", cause)
 			}
 		},
 		recovery: "Polling works again after %d failed attempt(s)",
@@ -574,6 +576,19 @@ func (c *Client) StartPolling(duration time.Duration, callback InteractionCallba
 	}()
 
 	return nil
+}
+
+// redactSessionValues removes the session credentials from a message before it
+// reaches a log. The poll request carries the correlation id and the secret key
+// in its query string, and a transport error quotes the URL it failed on, so
+// logging the error as it comes writes the secret somewhere it does not belong.
+func (c *Client) redactSessionValues(message string) string {
+	for _, value := range []string{c.secretKey, c.correlationID} {
+		if value != "" {
+			message = strings.ReplaceAll(message, value, "[redacted]")
+		}
+	}
+	return message
 }
 
 // failureRun reports the first failure of a run of failures, and the recovery
@@ -655,8 +670,9 @@ func (c *Client) getInteractions(callback InteractionCallback) error {
 	}
 	response := &types.PollResponse{}
 	if err := json.NewDecoder(resp.Body).Decode(response); err != nil {
-		c.logger.Error().Msgf("Could not decode interactions: %v\n", err)
-		return err
+		// reported by the polling loop once per run of failures, not here on
+		// every attempt
+		return errkit.Wrap(err, "could not decode the poll response")
 	}
 
 	for _, data := range response.Data {
@@ -829,7 +845,9 @@ func (c *Client) register(serverURL string, payload []byte) (bool, error) {
 		return false, errkit.Wrap(err, "could not make register request")
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
-		return true, errors.New("invalid token provided for interactsh server")
+		// The request reached the server but the session was not renewed, so
+		// this must not close a keep-alive failure run as if it had worked.
+		return false, fmt.Errorf("%w: invalid token provided for interactsh server", errAuth)
 	}
 	if resp.StatusCode != http.StatusOK {
 		data, _ := io.ReadAll(resp.Body)
