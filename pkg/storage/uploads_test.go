@@ -168,7 +168,8 @@ func TestOnEvictionMemoryMode(t *testing.T) {
 		var evicted []string
 
 		db, id, _ := newUploadTestDB(t, &Options{
-			EvictionTTL: 100 * time.Millisecond,
+			EvictionTTL:      100 * time.Millisecond,
+			EvictionStrategy: EvictionStrategyFixed,
 			OnEviction: func(correlationID string, _ *CorrelationData) {
 				mu.Lock()
 				defer mu.Unlock()
@@ -176,10 +177,13 @@ func TestOnEvictionMemoryMode(t *testing.T) {
 			},
 		})
 
-		time.Sleep(200 * time.Millisecond)
 		// goburrow/cache has no janitor; expiry is only processed on cache
-		// activity, so poke it.
-		db.cache.GetIfPresent(id)
+		// activity, so poke it, and wait for the poke to take effect rather than
+		// assuming a fixed wait outran the TTL on a loaded machine.
+		require.Eventually(t, func() bool {
+			_, found := db.cache.GetIfPresent(id)
+			return !found
+		}, 10*time.Second, 10*time.Millisecond)
 
 		require.Eventually(t, func() bool {
 			mu.Lock()
