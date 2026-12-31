@@ -125,6 +125,11 @@ var DefaultOptions = &Options{
 // TLSClientConfig, so it is dropped: the copy dials with DialContext and does
 // the TLS handshake itself. The copy has its own connection pool, so no
 // connection from the old, unverified TLS setup is reused.
+//
+// The copy offers http/1.1 through ALPN unless the caller set its own offer.
+// A service on the same certificate that speaks another protocol, such as
+// FTPS, accepts a client that offers nothing, so only an ALPN offer tells the
+// two services apart.
 func verifyTLS(t *http.Transport) (*http.Transport, error) {
 	if (t.DialTLSContext != nil || t.DialTLS != nil) && t.DialContext == nil && t.Dial == nil { //nolint:staticcheck // DialTLS and Dial are deprecated but still used
 		return nil, errors.New("tls enforced - transport has a custom TLS dialer only")
@@ -132,9 +137,17 @@ func verifyTLS(t *http.Transport) (*http.Transport, error) {
 	verifying := t.Clone()
 	verifying.DialTLSContext = nil
 	verifying.DialTLS = nil //nolint:staticcheck // DialTLS is deprecated but still used
-	if verifying.TLSClientConfig != nil {
-		verifying.TLSClientConfig.InsecureSkipVerify = false
+
+	if verifying.TLSClientConfig == nil {
+		verifying.TLSClientConfig = &tls.Config{} //nolint:exhaustruct,exhaustruct_v5 // the zero value is the default config
 	}
+
+	verifying.TLSClientConfig.InsecureSkipVerify = false
+
+	if len(verifying.TLSClientConfig.NextProtos) == 0 {
+		verifying.TLSClientConfig.NextProtos = []string{"http/1.1"}
+	}
+
 	return verifying, nil
 }
 
@@ -190,9 +203,6 @@ func New(options *Options) (*Client, error) {
 				primaryTLS = verifying.TLSClientConfig
 			} else if primaryTLS != nil {
 				// copy only the trust material: the fallback keeps its own ALPN settings
-				if verifying.TLSClientConfig == nil {
-					verifying.TLSClientConfig = &tls.Config{}
-				}
 				verifying.TLSClientConfig.RootCAs = primaryTLS.RootCAs
 				verifying.TLSClientConfig.ServerName = primaryTLS.ServerName
 				verifying.TLSClientConfig.Certificates = primaryTLS.Certificates
