@@ -54,6 +54,74 @@ func TestEmptySecretNeverMatches(t *testing.T) {
 	require.True(t, secretMatches("Secret", "secret"))
 }
 
+func TestSecretMatchesFoldsCase(t *testing.T) {
+	t.Parallel()
+
+	const (
+		stored = "9d5c2f1e-aa"
+		secret = "secret"
+	)
+
+	tests := []struct {
+		name, stored, secret string
+		want                 bool
+	}{
+		{"same", stored, stored, true},
+		{"ascii case", "9D5C2F1E-aa", "9d5c2f1e-AA", true},
+		{"different", stored, "9d5c2f1e-ab", false},
+		{"shorter", stored, "9d5c2f1e-a", false},
+		{"longer", stored, "9d5c2f1e-aab", false},
+		{"prefix of stored", stored, "9d5c2f1e", false},
+		{"non-ascii after a right prefix", stored, "9d5c2f1é-aa", false},
+		{"non-ascii right after the first digit", stored, "9é5c2f1e-aa", false},
+		{"non-ascii case", "ÉCOLE", "école", true},
+		{"kelvin sign is a k", "kk", "K\u212a", true},
+		{"long s is an s", "sss", "S\u017fs", true},
+		{"sharp s", "stra\u00dfe", "STRA\u1e9eE", true},
+		{"invalid utf-8 reads as the replacement rune", "a\xffb", "A\ufffdB", true},
+		{"two invalid bytes are two runes", "a\xff\xfeb", "a\ufffdb", false},
+		{"empty stored", "", secret, false},
+		{"empty secret", secret, "", false},
+		{"both empty", "", "", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			require.Equal(t, tt.want, secretMatches(tt.stored, tt.secret))
+		})
+	}
+}
+
+// secretMatches folds case like strings.EqualFold, so the two must agree on every
+// pair of short strings over an alphabet of case-folding corner cases.
+func TestSecretMatchesAgreesWithEqualFold(t *testing.T) {
+	t.Parallel()
+
+	alphabet := []string{
+		"a", "A", "k", "K", "\u212a", "s", "\u017f", "\u00df", "\u1e9e",
+		"\u00e9", "\u00c9", "\u03c3", "\u03c2", "\u03a3", "1", "\xff", "\ufffd",
+	}
+	words := make([]string, 0, 1+(1+len(alphabet))*len(alphabet))
+	words = append(words, "")
+
+	for _, x := range alphabet {
+		words = append(words, x)
+
+		for _, y := range alphabet {
+			words = append(words, x+y)
+		}
+	}
+
+	for _, stored := range words {
+		for _, secret := range words {
+			want := stored != "" && secret != "" && strings.EqualFold(stored, secret)
+			require.Equal(t, want, secretMatches(stored, secret), "%q %q", stored, secret)
+		}
+	}
+}
+
 // sharedTestRecords returns the records "msg-from" to "msg-to" (excluded), each
 // padded to size bytes.
 func sharedTestRecords(from, to, size int) []string {

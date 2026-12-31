@@ -6,12 +6,15 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"io"
 	"strings"
+	"unicode"
 )
 
 // maxRSAKeyBits is the largest RSA modulus accepted at registration. The server
@@ -87,9 +90,35 @@ func AppendMany(sep string, slices ...[]byte) []byte {
 }
 
 // secretMatches reports whether secret matches the stored secret of a
-// correlation-id. Shared buckets created by SetID (root-tld domains, the
-// server token) have no secret, and an empty secret never matches, so they
-// cannot be polled, deregistered or uploaded to by a client.
+// correlation-id, ignoring case like strings.EqualFold. Shared buckets created
+// by SetID (root-tld domains, the server token) have no secret, and an empty
+// secret never matches, so they cannot be polled, deregistered or uploaded to
+// by a client.
+//
+// It hashes the folded secrets and compares the digests in constant time, so
+// the time taken does not show how much of a guess was right. strings.EqualFold
+// stops at the first difference.
 func secretMatches(stored, secret string) bool {
-	return stored != "" && secret != "" && strings.EqualFold(stored, secret)
+	if stored == "" || secret == "" {
+		return false
+	}
+
+	storedDigest := sha256.Sum256([]byte(foldSecret(stored)))
+	secretDigest := sha256.Sum256([]byte(foldSecret(secret)))
+
+	return subtle.ConstantTimeCompare(storedDigest[:], secretDigest[:]) == 1
+}
+
+// foldSecret maps each rune of secret to the smallest rune of its case-folding
+// orbit, so two strings fold equally exactly when strings.EqualFold accepts
+// them. Invalid UTF-8 becomes U+FFFD, as EqualFold reads it.
+func foldSecret(secret string) string {
+	return strings.Map(func(r rune) rune {
+		smallest := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			smallest = min(smallest, f)
+		}
+
+		return smallest
+	}, secret)
 }

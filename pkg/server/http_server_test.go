@@ -494,3 +494,43 @@ func TestRegisterHandler_CorrelationIDValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckToken(t *testing.T) {
+	t.Parallel()
+
+	const token = "s3cret-Token"
+
+	tests := []struct {
+		name   string
+		auth   bool
+		token  string
+		header string
+		want   bool
+	}{
+		{"auth off takes no header", false, "", "", true},
+		{"auth off ignores a wrong header", false, "secret", "other", true},
+		{"exact", true, token, "s3cret-Token", true},
+		{"case is significant", true, token, "S3CRET-token", false},
+		{"shorter", true, token, "s3cret-Toke", false},
+		{"longer", true, token, "s3cret-Token!", false},
+		{"non-ascii", true, token, "s3cret-Tokén", false},
+		{"no header", true, token, "", false},
+		{"empty token and empty header", true, "", "", true},
+		{"empty token and a header", true, "", "x", false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			//nolint:exhaustruct,exhaustruct_v5 // only the auth fields are read
+			srv := &HTTPServer{options: &Options{Auth: test.auth, Token: test.token}}
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/poll", nil)
+
+			if test.header != "" {
+				req.Header.Set("Authorization", test.header)
+			}
+
+			require.Equal(t, test.want, srv.checkToken(req))
+		})
+	}
+}
