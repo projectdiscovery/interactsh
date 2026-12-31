@@ -34,6 +34,8 @@ var (
 	defaultConfigLocation = filepath.Join(folderutil.HomeDirOrDefault("."), ".config/interactsh-client/config.yaml")
 )
 
+const outputFileMode os.FileMode = 0o600
+
 func main() {
 	gologger.DefaultLogger.SetMaxLevel(levels.LevelVerbose)
 
@@ -154,7 +156,8 @@ func main() {
 	var outputFile *os.File
 	var err error
 	if cliOptions.Output != "" {
-		if outputFile, err = os.Create(cliOptions.Output); err != nil {
+		outputFile, err = createOutputFile(cliOptions.Output)
+		if err != nil {
 			gologger.Fatal().Msgf("Could not create output file: %s\n", err)
 		}
 		defer func() {
@@ -523,4 +526,11 @@ func writeLines(path string, lines []string) error {
 		b.WriteString("\n")
 	}
 	return os.WriteFile(path, []byte(b.String()), 0644)
+}
+
+// createOutputFile opens the -o file. A new file is private to the user, since
+// interactions can include credentials; the mode of an existing file is kept.
+func createOutputFile(path string) (*os.File, error) {
+	//nolint:gosec,wrapcheck // the path is the -o flag, and the error names it
+	return os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, outputFileMode)
 }
