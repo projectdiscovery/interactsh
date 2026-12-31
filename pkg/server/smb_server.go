@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"sync"
 
 	"github.com/projectdiscovery/goimpacket/pkg/relay"
 	"github.com/projectdiscovery/gologger"
@@ -11,6 +12,8 @@ import (
 // goimpacket. It replaces the previous Python/impacket smbserver wrapper.
 type SMBServer struct {
 	options *Options
+	mu      sync.Mutex
+	closed  bool
 	cancel  context.CancelFunc
 }
 
@@ -23,7 +26,15 @@ func NewSMBServer(options *Options) (*SMBServer, error) {
 // NetNTLMv2 hashes into the interactsh storage.
 func (h *SMBServer) ListenAndServe(smbAlive chan bool) error {
 	ctx, cancel := context.WithCancel(context.Background())
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		cancel()
+		smbAlive <- false
+		return nil
+	}
 	h.cancel = cancel
+	h.mu.Unlock()
 
 	smbAlive <- true
 	defer func() {
@@ -39,7 +50,11 @@ func (h *SMBServer) ListenAndServe(smbAlive chan bool) error {
 
 // Close stops the SMB capture server.
 func (h *SMBServer) Close() {
-	if h.cancel != nil {
-		h.cancel()
+	h.mu.Lock()
+	h.closed = true
+	cancel := h.cancel
+	h.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }

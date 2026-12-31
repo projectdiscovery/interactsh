@@ -25,6 +25,8 @@ var responderListenPorts = []int{445, 139}
 // chance of catching coerced authentications.
 type ResponderServer struct {
 	options *Options
+	mu      sync.Mutex
+	closed  bool
 	cancel  context.CancelFunc
 }
 
@@ -38,7 +40,15 @@ func NewResponderServer(options *Options) (*ResponderServer, error) {
 // least one listener is ready and false on shutdown.
 func (h *ResponderServer) ListenAndServe(responderAlive chan bool) error {
 	ctx, cancel := context.WithCancel(context.Background())
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		cancel()
+		responderAlive <- false
+		return nil
+	}
 	h.cancel = cancel
+	h.mu.Unlock()
 
 	// Always include the configured SMB port so users can override 445 the
 	// same way they always could.
@@ -87,8 +97,12 @@ func (h *ResponderServer) ListenAndServe(responderAlive chan bool) error {
 
 // Close stops every Responder capture listener.
 func (h *ResponderServer) Close() {
-	if h.cancel != nil {
-		h.cancel()
+	h.mu.Lock()
+	h.closed = true
+	cancel := h.cancel
+	h.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
