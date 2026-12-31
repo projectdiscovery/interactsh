@@ -405,6 +405,12 @@ func main() {
 			}
 		}
 	case !cliOptions.SkipAcme && len(cliOptions.Domains) > 0 && len(serverOptions.Hostmasters) > 0:
+		storageErr := acme.EnsureStorage(runner.HomeDir())
+		if storageErr != nil {
+			gologger.Error().Msgf("Could not configure ACME: %s", storageErr)
+
+			break
+		}
 		cfg, cfgErr := acme.NewCertmagicConfig(serverOptions.Hostmasters[0], acmeStore, cliOptions.Debug, cliOptions.Resolvers)
 		if cfgErr != nil {
 			gologger.Error().Msgf("Could not configure ACME: %s", cfgErr)
