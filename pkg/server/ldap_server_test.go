@@ -363,3 +363,34 @@ func TestLDAPStartTLSHandshakeFailureHidesTheError(t *testing.T) {
 	require.Equal(t, 1, code, "operationsError")
 	require.NotContains(t, diagnostic, "10.0.0.5")
 }
+
+// RFC 4511 section 4.14.1: a connection that already has TLS refuses
+// StartTLS with operationsError, and stays usable.
+func TestLDAPStartTLSRefusedWhenTLSIsEstablished(t *testing.T) {
+	t.Parallel()
+
+	addr, _ := startTestLDAPServerTLS(t, selfSignedTLSConfig(t))
+	conn := dialLDAP(t, addr)
+
+	_, err := conn.Write(ldapStartTLSRequest(1))
+	require.NoError(t, err)
+
+	code, _ := ldapResult(t, readLDAPBERPacket(t, conn))
+	require.Equal(t, 0, code)
+
+	tlsConn := tls.Client(conn, untrustingClientTLS())
+	require.NoError(t, tlsConn.HandshakeContext(t.Context()))
+
+	_, err = tlsConn.Write(ldapStartTLSRequest(2))
+	require.NoError(t, err)
+
+	code, _ = ldapResult(t, readLDAPBERPacket(t, tlsConn))
+	require.Equal(t, 1, code, "operationsError")
+
+	_, err = tlsConn.Write(ldapSearchRequest(3, "dc=example,dc=com", berTLV(0x87, []byte("cn"))))
+	require.NoError(t, err)
+
+	_ = readLDAPBERPacket(t, tlsConn) // the search entry
+	code, _ = ldapResult(t, readLDAPBERPacket(t, tlsConn))
+	require.Equal(t, 0, code, "search done")
+}
