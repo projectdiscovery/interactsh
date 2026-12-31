@@ -585,7 +585,8 @@ func (c *Client) getInteractions(callback InteractionCallback) error {
 		if stringsutil.ContainsAny(string(data), storage.ErrCorrelationIdNotFound.Error()) {
 			return storage.ErrCorrelationIdNotFound
 		}
-		return fmt.Errorf("could not poll interactions: %s", string(data))
+
+		return serverTextError("could not poll interactions", string(data))
 	}
 	response := &types.PollResponse{}
 	if err := json.NewDecoder(resp.Body).Decode(response); err != nil {
@@ -723,7 +724,8 @@ func (c *Client) Close() error {
 	}
 	if resp.StatusCode != http.StatusOK {
 		data, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("could not deregister to server: %s", string(data))
+
+		return serverTextError("could not deregister to server", string(data))
 	}
 
 	c.State.Store(Closed)
@@ -759,7 +761,8 @@ func (c *Client) performRegistration(serverURL string, payload []byte) error {
 	}
 	if resp.StatusCode != http.StatusOK {
 		data, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("could not register to server: %s", string(data))
+
+		return serverTextError("could not register to server", string(data))
 	}
 	response := &types.RegisterResponse{}
 	if err := json.NewDecoder(resp.Body).Decode(response); err != nil {
@@ -769,7 +772,7 @@ func (c *Client) performRegistration(serverURL string, payload []byte) error {
 		return errors.New("could not get register response")
 	}
 	if response.Message != "registration successful" {
-		return fmt.Errorf("could not get register response: %s", response.Message)
+		return serverTextError("could not get register response", response.Message)
 	}
 
 	// A successful registration is authoritative about what the server offers,

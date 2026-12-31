@@ -144,7 +144,8 @@ func (c *Client) UploadFiles(paths []string) ([]UploadedFile, error) {
 		// never caught the one it was aimed at. Reporting the status and body
 		// says something true whatever the cause.
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("could not upload files (%s): %s", resp.Status, strings.TrimSpace(string(body)))
+
+		return nil, serverTextError("could not upload files ("+escapeControl(resp.Status)+")", string(body))
 	}
 
 	response := &types.UploadResponse{}
