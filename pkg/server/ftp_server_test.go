@@ -513,3 +513,110 @@ func TestFTPSSilentClientReleasesSlot(t *testing.T) {
 	time.Sleep(2 * srv.handshakeTimeout)
 	client.send(t, 200, "NOOP")
 }
+
+// requireFreePorts fails the test when something still holds a loopback port.
+func requireFreePorts(t *testing.T, ports ...int) {
+	t.Helper()
+
+	var lc net.ListenConfig
+
+	for _, port := range ports {
+		ln, err := lc.Listen(context.Background(), "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+		require.NoError(t, err, "port %d is bound", port)
+		require.NoError(t, ln.Close())
+	}
+}
+
+// Close must leave no port of the server open, however it interleaves with
+// ListenAndServe, and ListenAndServe must return afterwards without reporting
+// the stop as a failure. A parallel test could take a port that this one just
+// released, so it runs alone.
+func TestFTPCloseStopsEveryPort(t *testing.T) { //nolint:paralleltest // see above
+	scenarios := []struct {
+		name string
+		// closeFirst closes the server before ListenAndServe starts.
+		closeFirst bool
+		// waitAlive closes it only after both ports reported alive. Otherwise
+		// nothing reads the alive channels, which have no buffer, as in
+		// interactsh-server: a report must not outlive Close.
+		waitAlive bool
+		closes    int
+	}{
+		{name: "before ListenAndServe", closeFirst: true, waitAlive: false, closes: 1},
+		{name: "twice before ListenAndServe", closeFirst: true, waitAlive: false, closes: 2},
+		{name: "while ListenAndServe starts", closeFirst: false, waitAlive: false, closes: 1},
+		{name: "after the ports are alive", closeFirst: false, waitAlive: true, closes: 1},
+		{name: "twice after the ports are alive", closeFirst: false, waitAlive: true, closes: 2},
+	}
+
+	for _, scenario := range scenarios { //nolint:paralleltest // see above
+		t.Run(scenario.name, func(t *testing.T) {
+			// One run can pass by luck, so the interleaving repeats.
+			for range 20 {
+				runFTPCloseScenario(t, scenario.closeFirst, scenario.waitAlive, scenario.closes)
+			}
+		})
+	}
+}
+
+func runFTPCloseScenario(t *testing.T, closeFirst, waitAlive bool, closes int) {
+	t.Helper()
+
+	ports := []int{allocateFreeTCPPort(t), allocateFreeTCPPort(t)}
+
+	srv, err := NewFTPServer(&Options{ //nolint:exhaustruct,exhaustruct_v5 // only what FTP reads
+		ListenIP:     "127.0.0.1",
+		FtpPort:      ports[0],
+		FtpsPort:     ports[1],
+		FTPDirectory: t.TempDir(),
+		Stats:        &Metrics{}, //nolint:exhaustruct,exhaustruct_v5 // counters
+	})
+	require.NoError(t, err)
+
+	size := 0
+	if waitAlive {
+		size = 2
+	}
+
+	ftpAlive, ftpsAlive := make(chan bool, size), make(chan bool, size)
+	done := make(chan struct{})
+	tlsConfig := generateSelfSignedTLSConfig(t)
+	closeServer := func() {
+		for range closes {
+			srv.Close()
+		}
+	}
+
+	if closeFirst {
+		closeServer()
+	}
+
+	go func() {
+		srv.ListenAndServe(tlsConfig, ftpAlive, ftpsAlive)
+		close(done)
+	}()
+
+	if waitAlive {
+		require.True(t, <-ftpAlive)
+		require.True(t, <-ftpsAlive)
+	}
+
+	if !closeFirst {
+		closeServer()
+	}
+
+	requireFreePorts(t, ports...)
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ListenAndServe did not return after Close")
+	}
+
+	requireFreePorts(t, ports...)
+
+	if waitAlive {
+		require.Empty(t, ftpAlive, "a stop must not report a failure")
+		require.Empty(t, ftpsAlive, "a stop must not report a failure")
+	}
+}
