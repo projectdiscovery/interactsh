@@ -2,12 +2,14 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -578,4 +580,144 @@ func TestUploadStoreMeasuresThroughFS(t *testing.T) {
 		_, err := store.dirSize(rel)
 		require.Error(t, err)
 	})
+}
+
+// diskBytes sums every regular file under the store's sessions directory,
+// staged temporary files included.
+func diskBytes(store *UploadStore) (int64, error) {
+	entries, err := os.ReadDir(store.sessionsRoot)
+	if err != nil {
+		return 0, fmt.Errorf("read sessions: %w", err)
+	}
+
+	var total int64
+
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+
+		size, err := store.dirSize(store.sessionPath(entry.Name()))
+		if err != nil {
+			return 0, err
+		}
+
+		total += size
+	}
+
+	return total, nil
+}
+
+func requireDiskBytes(t *testing.T, store *UploadStore) int64 {
+	t.Helper()
+
+	total, err := diskBytes(store)
+	require.NoError(t, err)
+
+	return total
+}
+
+// With nothing else running, a sweep brings the total back to what is on disk.
+func TestUploadStoreSweepRecoversTotalWhenIdle(t *testing.T) {
+	t.Parallel()
+
+	store := newTestUploadStore(t, nil)
+	_, _, err := store.Save(newCorrelationID(t), "a.bin", make([]byte, 100), 0)
+	require.NoError(t, err)
+
+	for _, drifted := range []int64{0, 5000} {
+		store.totalBytes.Store(drifted)
+		store.sweep()
+		require.EqualValues(t, 100, store.totalBytes.Load())
+	}
+}
+
+// exerciseSession runs uploads, rollbacks and a removal against one session,
+// which no other goroutine touches. Names repeat only across removals, so every
+// upload is of a new name.
+func exerciseSession(t *testing.T, store *UploadStore, sessionID string, iterations int) {
+	t.Helper()
+
+	for iteration := range iterations {
+		name := "f" + string(rune('a'+iteration%26)) + ".bin"
+		data := make([]byte, 10+iteration%7)
+
+		switch iteration % 4 {
+		case 0, 1:
+			_, _, err := store.Save(sessionID, name, data, 0)
+			if err != nil {
+				t.Error(err)
+			}
+		case 2:
+			staged, err := store.Stage(sessionID, name, data, 0)
+			if err != nil {
+				t.Error(err)
+
+				continue
+			}
+
+			if iteration%8 == 2 {
+				_ = store.Commit(staged)
+			}
+
+			store.Abort(staged)
+		default:
+			store.removeSessionNow(sessionID)
+		}
+	}
+}
+
+// sweepUntil sweeps until done is closed, checking after each sweep that the
+// total equals the disk. The check holds the write lock so that no upload is
+// half done when it looks.
+func sweepUntil(t *testing.T, store *UploadStore, done <-chan struct{}) {
+	t.Helper()
+
+	for {
+		store.sweep()
+
+		store.mu.Lock()
+		disk, err := diskBytes(store)
+		total := store.totalBytes.Load()
+		store.mu.Unlock()
+
+		if err != nil || disk != total {
+			t.Errorf("total is %d, disk holds %d (err %v)", total, disk, err)
+
+			return
+		}
+
+		select {
+		case <-done:
+			return
+		default:
+		}
+	}
+}
+
+// Whenever nothing is mid-call the total must equal the bytes on disk, which is
+// only so if no sweep stored a total that missed a change.
+func TestUploadStoreTotalMatchesDiskUnderConcurrentSweeps(t *testing.T) {
+	t.Parallel()
+
+	store := newTestUploadStore(t, nil)
+
+	var workers, sweeper sync.WaitGroup
+
+	done := make(chan struct{})
+
+	sweeper.Go(func() { sweepUntil(t, store, done) })
+
+	for range 4 {
+		sessionID := newCorrelationID(t)
+
+		workers.Go(func() { exerciseSession(t, store, sessionID, 40) })
+	}
+
+	workers.Wait()
+	close(done)
+	sweeper.Wait()
+
+	store.sweep()
+	require.Equal(t, requireDiskBytes(t, store), store.totalBytes.Load())
 }

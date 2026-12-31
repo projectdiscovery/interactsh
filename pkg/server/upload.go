@@ -120,6 +120,9 @@ type UploadStore struct {
 	correlationIDLength int
 
 	totalBytes atomic.Int64
+	// mu keeps a sweep, which locks it, apart from the calls that change the
+	// files and totalBytes, which read-lock it and so still run side by side.
+	mu sync.RWMutex
 
 	deleteCh chan string
 	closeCh  chan struct{}
@@ -314,6 +317,9 @@ func (s *UploadStore) Stage(correlationID, name string, data []byte, existingSiz
 		return nil, uploadErr(UploadErrOther, "invalid correlation-id")
 	}
 
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	// Reserve space before writing. existingSize is what this name already
 	// occupies, since overwriting replaces rather than adds. The cap applies even
 	// when delta <= 0: leftover temp files stay charged, so the total can already
@@ -360,6 +366,10 @@ func (s *UploadStore) Commit(st *stagedUpload) error {
 	if !isSafeUploadName(st.name) {
 		return uploadErr(UploadErrBadName, "invalid file name")
 	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	if err := s.rootFS.Rename(st.tmp, filepath.Join(dir, st.name)); err != nil {
 		return errors.Wrap(err, "could not commit uploaded file")
 	}
@@ -378,6 +388,9 @@ func (s *UploadStore) Commit(st *stagedUpload) error {
 // <sessionsRoot>/<correlationID>/<validated name>, so it can never reach another
 // session's files.
 func (s *UploadStore) Abort(st *stagedUpload) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	if !st.committed {
 		s.discardTemp(st.tmp, st.size, st.delta)
 		return
@@ -482,6 +495,10 @@ func (s *UploadStore) removeSessionNow(correlationID string) {
 	if dir == "" {
 		return
 	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	// An unmeasurable directory subtracts nothing; the sweep corrects the
 	// resulting overcount.
 	freed, err := s.dirSize(dir)
@@ -546,13 +563,17 @@ func (s *UploadStore) runJanitor() {
 }
 
 // sweep removes session directories older than the TTL and recomputes the
-// global byte total.
+// global byte total. Uploads wait for it: a change made while it measures would
+// be missing from the total it stores.
 //
 // Liveness is judged by directory mtime, never by asking the cache. A cache
 // lookup would refresh the entry's access time, so under the default sliding
 // eviction strategy probing every swept session would make exactly those
 // sessions immortal.
 func (s *UploadStore) sweep() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	entries, err := fs.ReadDir(s.rootFS.FS(), uploadsDirName)
 	if err != nil {
 		gologger.Warning().Msgf("Could not read upload directory: %s\n", err)
@@ -571,7 +592,7 @@ func (s *UploadStore) sweep() {
 		dir := path.Join(uploadsDirName, entry.Name())
 		info, err := entry.Info()
 		if err != nil {
-			// Gone since it was listed (deregister runs concurrently): nothing to count.
+			// Gone since it was listed: nothing to count.
 			complete = complete && errors.Is(err, fs.ErrNotExist)
 
 			continue
