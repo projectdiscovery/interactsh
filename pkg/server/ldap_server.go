@@ -368,8 +368,21 @@ func (ldapServer *LDAPServer) handleStartTLS(w ldap.ResponseWriter, m *ldap.Mess
 	var message strings.Builder
 	message.WriteString("Type=StartTLS\n")
 
+	// ldapserver handles StartTLS on the goroutine that reads the connection,
+	// and swaps the connection in SetConn there, so the check below cannot
+	// race with another StartTLS.
+	conn := m.Client.GetConn()
+	if _, ok := conn.(*tls.Conn); ok {
+		res := ldap.NewExtendedResponse(ldap.LDAPResultOperationsError)
+		res.SetResponseName(ldap.NoticeOfStartTLS)
+		res.SetDiagnosticMessage("TLS is already established")
+		w.Write(res)
+
+		return
+	}
+
 	tlsconfig, _ := ldapServer.getTLSconfig()
-	tlsConn := tls.Server(m.Client.GetConn(), tlsconfig)
+	tlsConn := tls.Server(conn, tlsconfig)
 	res := ldap.NewExtendedResponse(ldap.LDAPResultSuccess)
 	res.SetResponseName(ldap.NoticeOfStartTLS)
 	w.Write(res)
