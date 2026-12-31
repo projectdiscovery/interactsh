@@ -173,6 +173,27 @@ func (s *StorageRedis) applyWriteTTL(ctx context.Context, pipe redis.Cmdable, ke
 	}
 }
 
+// ensureConsumerKeyTTL binds consumer bookkeeping keys to metaKey's remaining
+// fixed TTL so they expire with the session rather than leaking with no expiry.
+func (s *StorageRedis) ensureConsumerKeyTTL(ctx context.Context, id string) {
+	if s.shouldRefreshTTL() {
+		return
+	}
+	ms := s.ttlMillis()
+	if ms <= 0 {
+		return
+	}
+	ttl, err := s.client.PTTL(ctx, s.metaKey(id)).Result()
+	if err != nil || ttl <= 0 {
+		ttl = time.Duration(ms) * time.Millisecond
+	}
+	pipe := s.client.Pipeline()
+	for _, k := range []string{s.lastSeenKey(id), s.offsetsKey(id), s.headKey(id)} {
+		pipe.PExpire(ctx, k, ttl)
+	}
+	_, _ = pipe.Exec(ctx)
+}
+
 // refreshTTL extends TTL on access when the sliding strategy is configured.
 func (s *StorageRedis) refreshTTL(ctx context.Context, keys ...string) {
 	if !s.shouldRefreshTTL() {
@@ -400,7 +421,11 @@ func (s *StorageRedis) GetInteractionsWithIdForConsumer(id, consumerID string) (
 	if err != nil {
 		return nil, fmt.Errorf("redis consumer read failed: %w", err)
 	}
-	s.refreshTTL(ctx, s.keys(id)...)
+	if s.shouldRefreshTTL() {
+		s.refreshTTL(ctx, s.keys(id)...)
+	} else {
+		s.ensureConsumerKeyTTL(ctx, id)
+	}
 	if len(raw) == 0 {
 		return nil, nil
 	}
@@ -415,6 +440,7 @@ func (s *StorageRedis) RemoveConsumer(id, consumerID string) error {
 	if err != nil && !errors.Is(err, redis.Nil) {
 		return fmt.Errorf("redis remove consumer failed: %w", err)
 	}
+	s.ensureConsumerKeyTTL(ctx, id)
 	return nil
 }
 
