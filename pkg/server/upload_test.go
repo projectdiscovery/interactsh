@@ -444,6 +444,108 @@ func TestUploadStoreSweepKeepsTotalWhenSessionUnreadable(t *testing.T) {
 	}
 }
 
+// abortWithoutPermission stages 100 bytes over a name that already holds
+// existing bytes, then aborts it while the session directory is read-only so
+// the temp file cannot be removed.
+func abortWithoutPermission(t *testing.T, store *UploadStore, sessionID string, existing int) {
+	t.Helper()
+
+	st, err := store.Stage(sessionID, "a.bin", make([]byte, 100), int64(existing))
+	require.NoError(t, err)
+
+	dir := store.sessionDir(sessionID)
+	chmodForTest(t, dir, 0o500)
+	store.Abort(st)
+	setDirMode(t, dir, 0o700)
+}
+
+// A temp file that cannot be removed stays charged in full, not by delta, and
+// the sweep must agree.
+func TestUploadStoreAbortKeepsUnremovableTempFileCharged(t *testing.T) {
+	t.Parallel()
+	skipUnlessPermissionsEnforced(t)
+
+	t.Run("new name", func(t *testing.T) {
+		t.Parallel()
+
+		store := newTestUploadStore(t, nil)
+		sessionID := newCorrelationID(t)
+		abortWithoutPermission(t, store, sessionID, 0)
+
+		require.Len(t, sessionFilesOnDisk(t, store, sessionID), 1, "the temp file is still on disk")
+		require.EqualValues(t, 100, store.totalBytes.Load())
+		store.sweep()
+		require.EqualValues(t, 100, store.totalBytes.Load(), "the recount agrees with the charge")
+	})
+
+	t.Run("same-size replacement", func(t *testing.T) {
+		t.Parallel()
+
+		store := newTestUploadStore(t, nil)
+		sessionID := newCorrelationID(t)
+		_, _, err := store.Save(sessionID, "a.bin", make([]byte, 100), 0)
+		require.NoError(t, err)
+
+		abortWithoutPermission(t, store, sessionID, 100)
+
+		// The original and the leftover are both on disk.
+		require.Len(t, sessionFilesOnDisk(t, store, sessionID), 2)
+		require.EqualValues(t, 200, store.totalBytes.Load())
+		store.sweep()
+		require.EqualValues(t, 200, store.totalBytes.Load(), "the recount agrees with the charge")
+	})
+
+	t.Run("successful removal still releases the reservation", func(t *testing.T) {
+		t.Parallel()
+
+		store := newTestUploadStore(t, nil)
+		sessionID := newCorrelationID(t)
+		_, _, err := store.Save(sessionID, "a.bin", make([]byte, 100), 0)
+		require.NoError(t, err)
+
+		st, err := store.Stage(sessionID, "a.bin", make([]byte, 60), 100)
+		require.NoError(t, err)
+		store.Abort(st)
+		require.EqualValues(t, 100, store.totalBytes.Load())
+		require.Len(t, sessionFilesOnDisk(t, store, sessionID), 1)
+	})
+}
+
+// The cap applies to same-size replacements too, whose delta is 0. Otherwise
+// leftovers pile up without any upload being refused.
+func TestUploadStoreStageRefusesReplacementOnceLeftoversFillTheCap(t *testing.T) {
+	t.Parallel()
+	skipUnlessPermissionsEnforced(t)
+
+	store := newTestUploadStore(t, func(o *Options) { o.UploadMaxTotalSize = 250 })
+	sessionID := newCorrelationID(t)
+	_, _, err := store.Save(sessionID, "a.bin", make([]byte, 100), 0)
+	require.NoError(t, err)
+
+	abortWithoutPermission(t, store, sessionID, 100) // 200 on disk
+	abortWithoutPermission(t, store, sessionID, 100) // 300 on disk
+
+	_, err = store.Stage(sessionID, "a.bin", make([]byte, 100), 100)
+
+	var ue *UploadError
+
+	require.ErrorAs(t, err, &ue)
+	require.Equal(t, UploadErrOutOfSpace, ue.Kind)
+	require.Len(t, sessionFilesOnDisk(t, store, sessionID), 3, "a refused upload writes nothing")
+	require.EqualValues(t, 300, store.totalBytes.Load())
+}
+
+// sessionFilesOnDisk lists the entries of a session directory, temp files
+// included.
+func sessionFilesOnDisk(t *testing.T, store *UploadStore, id string) []os.DirEntry {
+	t.Helper()
+
+	entries, err := os.ReadDir(store.sessionDir(id))
+	require.NoError(t, err)
+
+	return entries
+}
+
 // rootFS.FS() accepts only fs.ValidPath names, so a name built with
 // filepath.Join would fail every measurement on Windows.
 func TestUploadStoreMeasuresThroughFS(t *testing.T) {
