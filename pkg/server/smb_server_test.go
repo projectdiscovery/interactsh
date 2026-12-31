@@ -261,3 +261,43 @@ func receiveSMBTestPacket(t *testing.T, conn net.Conn) []byte {
 	require.True(t, strings.HasPrefix(string(packet), "\xfeSMB"))
 	return packet
 }
+
+func TestSMBServerCloseBeforeAndDuringStart(t *testing.T) {
+	// Closing before ListenAndServe must not bind a port or hang.
+	opts := &Options{Domains: []string{"oast.example.com"}, ListenIP: "127.0.0.1", SmbPort: 0, Token: "t", Storage: newTestStorage(t), Stats: &Metrics{}}
+	srv, err := NewSMBServer(opts)
+	require.NoError(t, err)
+	srv.Close()
+	alive := make(chan bool, 2)
+	require.NoError(t, srv.ListenAndServe(alive))
+	require.False(t, <-alive)
+
+	// Closing concurrently with ListenAndServe must be race-free.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+	opts2 := &Options{Domains: []string{"oast.example.com"}, ListenIP: "127.0.0.1", SmbPort: port, Token: "t", Storage: newTestStorage(t), Stats: &Metrics{}}
+	srv2, err := NewSMBServer(opts2)
+	require.NoError(t, err)
+	alive2 := make(chan bool, 2)
+	done := make(chan error, 1)
+	go func() { done <- srv2.ListenAndServe(alive2) }()
+	srv2.Close()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("SMBServer.ListenAndServe did not stop after concurrent Close")
+	}
+}
+
+func TestResponderServerCloseBeforeStart(t *testing.T) {
+	opts := &Options{Domains: []string{"oast.example.com"}, ListenIP: "127.0.0.1", SmbPort: 0, Token: "t", Storage: newTestStorage(t), Stats: &Metrics{}}
+	srv, err := NewResponderServer(opts)
+	require.NoError(t, err)
+	srv.Close()
+	alive := make(chan bool, 2)
+	require.NoError(t, srv.ListenAndServe(alive))
+	require.False(t, <-alive)
+}
