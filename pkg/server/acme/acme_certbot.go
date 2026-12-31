@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -25,6 +24,11 @@ var DefaultResolvers = []string{
 
 // CleanupStorage perform cleanup routines tasks
 func CleanupStorage() {
+	// Cleaning creates lock files, which must not land in the working directory.
+	if isRelativeFileStorage(certmagic.Default.Storage) {
+		return
+	}
+
 	cleanupOptions := certmagic.CleanStorageOptions{OCSPStaples: true}
 	_ = certmagic.CleanStorage(context.Background(), certmagic.Default.Storage, cleanupOptions)
 }
@@ -34,8 +38,37 @@ type CertificateFiles struct {
 	PrivKeyPath string
 }
 
+// isRelativeFileStorage reports whether storage keeps its files relative to the
+// working directory.
+func isRelativeFileStorage(storage certmagic.Storage) bool {
+	fileStorage, ok := storage.(*certmagic.FileStorage)
+
+	return ok && !filepath.IsAbs(fileStorage.Path)
+}
+
+// EnsureStorage keeps certificates out of the working directory. certmagic
+// derives its default storage path from XDG_DATA_HOME, or from the home directory
+// variables when that is unset. The path is relative when the variable it uses is
+// relative or none is set. In that case, EnsureStorage makes
+// home/.local/share/certmagic the default storage, and fails when home is not an
+// absolute path.
+func EnsureStorage(home string) error {
+	if !isRelativeFileStorage(certmagic.Default.Storage) {
+		return nil
+	}
+
+	if !filepath.IsAbs(home) {
+		return errors.New("cannot find a directory to store certificates: set HOME, or XDG_DATA_HOME to an absolute path")
+	}
+
+	certmagic.Default.Storage = &certmagic.FileStorage{Path: filepath.Join(home, ".local", "share", "certmagic")}
+
+	return nil
+}
+
 // NewCertmagicConfig creates and configures a *certmagic.Config for ACME DNS-01 challenge.
 // The returned config can be reused across multiple HandleWildcardCertificates calls.
+// It uses certmagic's default storage, so call EnsureStorage first.
 func NewCertmagicConfig(email string, store *Provider, debug bool, customResolvers []string) (*certmagic.Config, error) {
 	logger, err := zap.NewProduction()
 	if err != nil {
@@ -93,9 +126,8 @@ func HandleWildcardCertificates(cfg *certmagic.Config, domain string) ([]tls.Cer
 		gologger.Error().Msgf("Could not manage certmagic certs: %s", syncErr)
 	}
 
-	if creating {
-		home, _ := os.UserHomeDir()
-		gologger.Info().Msgf("Successfully Created SSL Certificate at: %s", filepath.Join(home, ".local", "share", "certmagic"))
+	if fileStorage, ok := cfg.Storage.(*certmagic.FileStorage); ok && creating {
+		gologger.Info().Msgf("Successfully Created SSL Certificate at: %s", fileStorage.Path)
 	}
 
 	// attempts to extract certificates from caddy

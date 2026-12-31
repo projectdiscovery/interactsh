@@ -161,3 +161,69 @@ func TestObtainApexCertIfMissing(t *testing.T) {
 		assert.False(t, called, "obtain must be skipped when apex cert already exists")
 	})
 }
+
+// useDefaultStorage replaces certmagic's package-level default storage for the
+// test. The default is computed when certmagic is initialised, so setting HOME
+// in a test does not change it.
+func useDefaultStorage(t *testing.T, storage certmagic.Storage) {
+	t.Helper()
+
+	original := certmagic.Default.Storage
+	certmagic.Default.Storage = storage
+
+	t.Cleanup(func() { certmagic.Default.Storage = original })
+}
+
+// relativeStorage is certmagic's default path when neither HOME nor
+// XDG_DATA_HOME is set.
+func relativeStorage() *certmagic.FileStorage {
+	return &certmagic.FileStorage{Path: filepath.Join(".local", "share", "certmagic")}
+}
+
+// TestEnsureStorage verifies that certificates never land in the working
+// directory and that an absolute default path is left alone.
+//
+//nolint:paralleltest // replaces certmagic.Default.Storage
+func TestEnsureStorage(t *testing.T) {
+	t.Run("relative default falls back to the home directory", func(t *testing.T) {
+		useDefaultStorage(t, relativeStorage())
+		home := t.TempDir()
+
+		require.NoError(t, EnsureStorage(home))
+
+		want := &certmagic.FileStorage{Path: filepath.Join(home, ".local", "share", "certmagic")}
+		assert.Equal(t, want, certmagic.Default.Storage)
+
+		cfg, err := NewCertmagicConfig("admin@example.com", NewProvider(), false, nil)
+		require.NoError(t, err)
+		assert.Equal(t, want, cfg.Storage)
+	})
+
+	t.Run("relative default without an absolute home is an error naming HOME", func(t *testing.T) {
+		useDefaultStorage(t, relativeStorage())
+
+		for _, home := range []string{"", "home"} {
+			require.ErrorContains(t, EnsureStorage(home), "HOME")
+			assert.Equal(t, relativeStorage(), certmagic.Default.Storage)
+		}
+	})
+
+	t.Run("absolute default is kept", func(t *testing.T) {
+		storage := &certmagic.FileStorage{Path: t.TempDir()}
+		useDefaultStorage(t, storage)
+
+		require.NoError(t, EnsureStorage(t.TempDir()))
+		assert.Equal(t, storage, certmagic.Default.Storage)
+	})
+}
+
+// TestCleanupStorageIgnoresRelativePath verifies that cleanup does not create
+// lock files in the working directory.
+func TestCleanupStorageIgnoresRelativePath(t *testing.T) {
+	useDefaultStorage(t, relativeStorage())
+	t.Chdir(t.TempDir())
+
+	CleanupStorage()
+
+	assert.NoDirExists(t, filepath.Join(".local", "share", "certmagic"))
+}
