@@ -376,7 +376,9 @@ func (ldapServer *LDAPServer) handleStartTLS(w ldap.ResponseWriter, m *ldap.Mess
 
 	if err := tlsConn.Handshake(); err != nil {
 		_, _ = fmt.Fprintf(&message, "Result=StartTLS Handshake error %s\n", err.Error())
-		res.SetDiagnosticMessage(fmt.Sprintf("StartTLS Handshake error : \"%s\"", err.Error()))
+		// The reply is plain text, and the error can name the local address.
+		gologger.Debug().Msgf("LDAP StartTLS handshake with %s failed: %s\n", m.Client.Addr(), err)
+		res.SetDiagnosticMessage("StartTLS handshake failed")
 		res.SetResultCode(ldap.LDAPResultOperationsError)
 		w.Write(res)
 		return
