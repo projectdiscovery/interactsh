@@ -8,8 +8,12 @@ import (
 	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/gologger/formatter"
 	"github.com/projectdiscovery/gologger/levels"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -266,4 +270,95 @@ func TestStartPollingRapidRestart(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 	require.NoError(t, c.StopPolling())
 	require.Equal(t, Idle, c.State.Load())
+}
+
+// blockedInPoll reports whether a goroutine is waiting for the read lock inside
+// pollUnlessStopped.
+func blockedInPoll() bool {
+	buf := make([]byte, 1<<20)
+	buf = buf[:runtime.Stack(buf, true)]
+
+	for g := range strings.SplitSeq(string(buf), "\n\n") {
+		if strings.Contains(g, "sync.RWMutex.RLock") && strings.Contains(g, "(*Client).pollUnlessStopped") {
+			return true
+		}
+	}
+
+	return false
+}
+
+// A poll that is due while StopPolling holds the lock must not run once
+// StopPolling returns: the server has already deleted what it would fetch, and
+// the stopped callback would receive it.
+//
+//nolint:paralleltest // the stack scan must not see the pollers of other tests
+func TestStopPollingIsFinalForAPollWaitingForTheLock(t *testing.T) {
+	var (
+		polls     atomic.Int64
+		delivered atomic.Int64
+		started   = make(chan struct{})
+		release   = make(chan struct{})
+	)
+	//nolint:exhaustruct,exhaustruct_v5 // the other options keep their defaults
+	httpClient := retryablehttp.NewClient(retryablehttp.Options{RetryMax: 0})
+	httpClient.HTTPClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		if polls.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+
+		//nolint:exhaustruct,exhaustruct_v5 // a response needs only a status and a body
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"extra":["{\"protocol\":\"dns\"}"]}`)),
+		}, nil
+	})
+	//nolint:exhaustruct,exhaustruct_v5 // a polling client needs only these fields, as in the other tests
+	poller := &Client{
+		serverURL:     &url.URL{Scheme: "https", Host: "oast.example.com"}, //nolint:exhaustruct,exhaustruct_v5 // host
+		correlationID: "cid",
+		secretKey:     "sec",
+		httpClient:    httpClient,
+		logger:        gologger.DefaultLogger,
+	}
+	callback := func(*types.Interaction) { delivered.Add(1) }
+
+	require.NoError(t, poller.StartPolling(time.Millisecond, callback))
+	<-started
+
+	// Stand in for a second poll, so that StopPolling has to wait for a reader
+	// while the first one finishes.
+	poller.busy.RLock()
+
+	stopped := make(chan error, 1)
+
+	go func() { stopped <- poller.StopPolling() }()
+
+	// TryRLock fails once a writer is waiting.
+	for poller.busy.TryRLock() {
+		poller.busy.RUnlock()
+		runtime.Gosched()
+	}
+
+	// The first poll ends and the ticker is due again. The poller now waits for
+	// the read lock behind StopPolling, which waits for ours.
+	close(release)
+
+	deadline := time.Now().Add(10 * time.Second)
+
+	for !blockedInPoll() {
+		require.True(t, time.Now().Before(deadline), "the poller never waited for the lock")
+		runtime.Gosched()
+	}
+
+	poller.busy.RUnlock()
+	require.NoError(t, <-stopped)
+
+	// Whatever read lock the poller holds is released only after it decided
+	// whether to poll.
+	poller.busy.Lock()
+	poller.busy.Unlock() //nolint:staticcheck // SA2001: the empty critical section waits for the poller
+
+	require.Equal(t, int64(1), polls.Load(), "a poll started after StopPolling returned")
+	require.Equal(t, int64(1), delivered.Load(), "a callback ran after StopPolling returned")
 }
