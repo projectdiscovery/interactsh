@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -167,10 +169,9 @@ func main() {
 		}()
 	}
 
-	var sessionInfo *options.SessionInfo
-	if fileutil.FileExists(cliOptions.SessionFile) {
-		// attempt to load session info - silently ignore on failure
-		_ = fileutil.Unmarshal(fileutil.YAML, []byte(cliOptions.SessionFile), &sessionInfo)
+	sessionInfo, err := loadSession(cliOptions.SessionFile)
+	if err != nil {
+		gologger.Fatal().Msgf("Could not read session file: %s\n", err)
 	}
 
 	client, err := client.New(newClientOptions(cliOptions, sessionInfo))
@@ -178,11 +179,29 @@ func main() {
 		gologger.Fatal().Msgf("Could not create client: %s\n", err)
 	}
 
+	// Save the session as soon as it is registered, so a registered session is
+	// always on disk, whatever happens next.
+	if cliOptions.SessionFile != "" {
+		saveErr := saveSession(client, cliOptions.SessionFile, sessionInfo != nil)
+		if saveErr != nil {
+			gologger.Fatal().Msgf("Could not save session file: %s\n", saveErr)
+		}
+	}
+
 	// Uploads must follow registration, since the server verifies the session,
 	// and precede the payload listing so every URL is shown together.
 	fileURLs := uploadFiles(client, cliOptions)
 
 	interactshURLs := generatePayloadURL(cliOptions.NumberOfPayloads, cliOptions.Note, client)
+
+	// The uploads and payloads add the notes. The keys are already saved, so a
+	// failure here costs only the notes.
+	if cliOptions.SessionFile != "" && cliOptions.Note != "" {
+		noteErr := client.SaveSessionTo(cliOptions.SessionFile)
+		if noteErr != nil {
+			gologger.Warning().Msgf("Could not save the notes to the session file: %s\n", noteErr)
+		}
+	}
 
 	gologger.Info().Msgf("Listing %d payload for OOB Testing\n", cliOptions.NumberOfPayloads)
 	for _, interactshURL := range interactshURLs {
@@ -329,9 +348,6 @@ func main() {
 	c := make(chan os.Signal, 1)
 	signal.Notify(c, os.Interrupt)
 	for range c {
-		if cliOptions.SessionFile != "" {
-			_ = client.SaveSessionTo(cliOptions.SessionFile)
-		}
 		_ = client.StopPolling()
 		// whether the session is saved/loaded it shouldn't be destroyed {
 		if cliOptions.SessionFile == "" {
@@ -417,13 +433,11 @@ func uploadFiles(c *client.Client, cliOptions *options.CLIClientOptions) []strin
 		// Registration already happened -- it has to, since upload support is
 		// only advertised in the register response -- so a session exists on the
 		// server. Wind it down the same way the signal handler does, rather than
-		// leaving it to sit until the eviction TTL: persist it if the user asked
-		// for a resumable session, otherwise deregister it. Doing neither would
-		// overstate the server's live session count for every client that trips
-		// this path, and would strand a session the user cannot resume.
-		if cliOptions.SessionFile != "" {
-			_ = c.SaveSessionTo(cliOptions.SessionFile)
-		} else {
+		// leaving it to sit until the eviction TTL: with a session file it is
+		// already saved and stays registered to resume, otherwise deregister it.
+		// Doing neither would overstate the server's live session count for every
+		// client that trips this path.
+		if cliOptions.SessionFile == "" {
 			_ = c.Close()
 		}
 		// Name the server in both failures. The client registers with one server
@@ -533,4 +547,54 @@ func writeLines(path string, lines []string) error {
 func createOutputFile(path string) (*os.File, error) {
 	//nolint:gosec,wrapcheck // the path is the -o flag, and the error names it
 	return os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, outputFileMode)
+}
+
+// loadSession reads the -sf file. A missing or empty file means a new session
+// and returns nil. Any other failure is an error, since the new session would
+// be saved over the file.
+//
+//nolint:nilnil // a nil session is a new session
+func loadSession(path string) (*options.SessionInfo, error) {
+	if path == "" {
+		return nil, nil
+	}
+
+	file, err := os.Open(path) //nolint:gosec // the path is the -sf flag
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("open session file: %w", err)
+	}
+
+	defer func() { _ = file.Close() }()
+
+	var sessionInfo *options.SessionInfo
+
+	err = fileutil.UnmarshalFromReader(fileutil.YAML, file, &sessionInfo)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("could not parse %s: %w", path, err)
+	}
+
+	return sessionInfo, nil
+}
+
+// saveSession writes the session file right after registration. A new session
+// that cannot be saved is deregistered and returns the error, since nobody could
+// poll it. A resumed session warns and goes on: its file, which may be on a
+// read-only mount, still names the session.
+func saveSession(sessionClient *client.Client, path string, resumed bool) error {
+	err := sessionClient.SaveSessionTo(path)
+	if err == nil {
+		return nil
+	}
+
+	if resumed {
+		gologger.Warning().Msgf("Could not save session file %s; the existing one is kept: %s\n", path, err)
+
+		return nil
+	}
+
+	return errors.Join(err, sessionClient.Close())
 }
