@@ -190,3 +190,55 @@ func TestSMTPMessagesOverTheSizeLimit(t *testing.T) {
 	require.Equal(t, "250", smtpCmdCode(t, conn, "RSET"))
 	require.Equal(t, "451", smtpCmdCode(t, conn, "MAIL FROM:<a@a.com>"))
 }
+
+// A MAIL inside an open transaction abandons it, like RSET does. go-smtp keeps
+// that transaction's recipients, so accepting the MAIL would store the next
+// message for them too, and would let an aborted BDAT go unnoticed.
+func TestSMTPNestedMailAbandonsTheTransaction(t *testing.T) {
+	t.Parallel()
+
+	for name, finish := range map[string]func(t *testing.T, conn net.Conn){
+		"DATA": func(t *testing.T, conn net.Conn) {
+			t.Helper()
+			require.Equal(t, "354", smtpCmdCode(t, conn, "DATA"))
+			require.Equal(t, "451", smtpCmdCode(t, conn, "Subject: test\r\n\r\nbody\r\n."))
+		},
+		// smtpCmdCode appends CRLF, so each chunk is "X\r\n".
+		"BDAT": func(t *testing.T, conn net.Conn) {
+			t.Helper()
+			require.Equal(t, "451", smtpCmdCode(t, conn, "BDAT 3 LAST\r\nX"))
+		},
+		"aborted BDAT": func(t *testing.T, conn net.Conn) {
+			t.Helper()
+			require.Equal(t, "451", smtpCmdCode(t, conn, "BDAT 3\r\nX"))
+			require.Equal(t, "250", smtpCmdCode(t, conn, "RSET"))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			store, addr := startTranscriptSMTP(t, false)
+
+			var dialer net.Dialer
+
+			conn, err := dialer.DialContext(t.Context(), "tcp", addr)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = conn.Close() })
+
+			_, err = bufio.NewReader(conn).ReadString('\n') // banner
+			require.NoError(t, err)
+			require.Equal(t, "250", smtpCmdCode(t, conn, "EHLO client"))
+			require.Equal(t, "250", smtpCmdCode(t, conn, "MAIL FROM:<a@a.com>"))
+			require.Equal(t, "250", smtpCmdCode(t, conn, "RCPT TO:<first@aby.example.com>"))
+			require.Equal(t, "451", smtpCmdCode(t, conn, "MAIL FROM:<b@b.com>"))
+			require.Equal(t, "451", smtpCmdCode(t, conn, "RCPT TO:<second@cdz.example.com>"))
+			finish(t, conn)
+			require.Equal(t, "451", smtpCmdCode(t, conn, "MAIL FROM:<b@b.com>"))
+
+			store.mu.Lock()
+			defer store.mu.Unlock()
+
+			require.Empty(t, store.items)
+		})
+	}
+}
