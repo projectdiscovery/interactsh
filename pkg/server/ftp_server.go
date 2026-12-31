@@ -278,7 +278,11 @@ var (
 	_ ftpserver.ClientDriverExtensionRemoveDir    = (*ftpSession)(nil)
 )
 
-var errFTPNoTLS = errors.New("TLS is not enabled on this port")
+var (
+	errFTPNoTLS = errors.New("TLS is not enabled on this port")
+	// errFTPNoPASV is quoted in a reply, so it names no address.
+	errFTPNoPASV = errors.New("no IPv4 address to advertise, use EPSV")
+)
 
 func (d *ftpDriver) GetSettings() (*ftpserver.Settings, error) {
 	settings := &ftpserver.Settings{
@@ -294,9 +298,16 @@ func (d *ftpDriver) GetSettings() (*ftpserver.Settings, error) {
 		// of interactsh have always had, rather than the default 30.
 		ConnectionTimeout: 60,
 		IdleTimeout:       ftpIdleSeconds,
+		// A server STAT names ListenAddr, which can be a private address. STAT
+		// on a path still works.
+		DisableSTAT: true,
 	}
 	if d.tlsConfig != nil {
 		settings.TLSRequired = ftpserver.ImplicitEncryption
+	}
+	// With no address known, PASV advertises the control connection's own.
+	if len(d.server.options.IPAddresses) > 0 {
+		settings.PublicIPResolver = d.publicIPv4
 	}
 	return settings, nil
 }
@@ -376,6 +387,33 @@ func (l *handshakeListener) Accept() (net.Conn, error) {
 	_ = conn.SetDeadline(time.Now().Add(l.timeout))
 
 	return conn, nil
+}
+
+// publicIPv4 is the address a PASV reply gives: the local address when it is
+// one of the -ip addresses, else the first IPv4 one. The local address alone
+// can be a private one behind NAT.
+//
+// PASV cannot carry IPv6, and an IPv6 client's data connection would fail
+// ftpserverlib's address match anyway, so those clients get a refusal and use
+// EPSV.
+func (d *ftpDriver) publicIPv4(cc ftpserver.ClientContext) (string, error) {
+	local, ok := cc.LocalAddr().(*net.TCPAddr)
+	if !ok || local.IP.To4() == nil {
+		return "", errFTPNoPASV
+	}
+
+	ips := d.server.options.IPAddresses
+	if slices.ContainsFunc(ips, local.IP.Equal) {
+		return local.IP.To4().String(), nil
+	}
+
+	for _, ip := range ips {
+		if ip4 := ip.To4(); ip4 != nil {
+			return ip4.String(), nil
+		}
+	}
+
+	return "", errFTPNoPASV
 }
 
 // ftpSession is the file system a logged-in client sees: the FTP root,

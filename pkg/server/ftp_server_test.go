@@ -199,8 +199,9 @@ func (c *ftpTestClient) send(t *testing.T, code int, format string, args ...any)
 
 var passiveReply = regexp.MustCompile(`\((\d+),(\d+),(\d+),(\d+),(\d+),(\d+)\)|\|\|\|(\d+)\|`)
 
-// passive sends PASV or EPSV and returns the port the reply gives.
-func (c *ftpTestClient) passive(t *testing.T, command string) string {
+// passive sends PASV or EPSV and returns the address the reply gives. An EPSV
+// reply has no host.
+func (c *ftpTestClient) passive(t *testing.T, command string) (string, string) {
 	t.Helper()
 
 	code := map[string]int{"PASV": 227, "EPSV": 229}[command]
@@ -208,13 +209,13 @@ func (c *ftpTestClient) passive(t *testing.T, command string) string {
 	require.NotNil(t, match, command)
 
 	if match[7] != "" {
-		return match[7]
+		return "", match[7]
 	}
 
 	hi, _ := strconv.Atoi(match[5])
 	lo, _ := strconv.Atoi(match[6])
 
-	return strconv.Itoa(hi*256 + lo)
+	return strings.Join(match[1:5], "."), strconv.Itoa(hi*256 + lo)
 }
 
 // startFTPTestServer serves FTP on loopback, and FTPS too when tlsConfig is
@@ -255,7 +256,7 @@ func startFTPTestServer(t *testing.T, srv *FTPServer, tlsConfig *tls.Config) (st
 	return ftpAddr, ftpsAddr
 }
 
-func newFTPTestServer(t *testing.T) *FTPServer {
+func newFTPTestServer(t *testing.T, ips ...net.IP) *FTPServer {
 	t.Helper()
 
 	store, err := storage.New(&storage.Options{EvictionTTL: time.Hour}) //nolint:exhaustruct,exhaustruct_v5 // defaults
@@ -267,6 +268,7 @@ func newFTPTestServer(t *testing.T) *FTPServer {
 	srv, err := NewFTPServer(&Options{ //nolint:exhaustruct,exhaustruct_v5 // only what FTP reads
 		ListenIP:     "127.0.0.1",
 		FTPDirectory: t.TempDir(),
+		IPAddresses:  ips,
 		Storage:      store,
 		Stats:        &Metrics{}, //nolint:exhaustruct,exhaustruct_v5 // counters
 		Token:        "token",
@@ -308,7 +310,7 @@ func passiveBurst(t *testing.T, client *ftpTestClient) string {
 
 	for range 10 {
 		for _, command := range []string{"EPSV", "PASV"} {
-			port := client.passive(t, command)
+			_, port := client.passive(t, command)
 			ports = append(ports, port)
 		}
 	}
@@ -367,7 +369,7 @@ func TestFTPPassiveListenerPerConnection(t *testing.T) {
 		t.Cleanup(func() { _ = lib.Stop() })
 
 		client := loginFTPTest(t, lib.Addr(), false)
-		port := client.passive(t, "EPSV")
+		_, port := client.passive(t, "EPSV")
 
 		require.NoError(t, client.PrintfLine("LIST"))
 
@@ -386,6 +388,97 @@ func (d shortDataTimeout) GetSettings() (*ftpserver.Settings, error) {
 	settings.ConnectionTimeout = 1
 
 	return settings, err
+}
+
+// A server STAT would name the listen address, a private one behind NAT.
+func TestFTPStatusHidesTheListenAddress(t *testing.T) {
+	t.Parallel()
+
+	addr, _ := startFTPTestServer(t, newFTPTestServer(t), nil)
+	client := loginFTPTest(t, addr, false)
+
+	require.NotContains(t, client.send(t, 502, "STAT"), "127.0.0.1")
+	client.send(t, 212, "STAT /")
+}
+
+// PASV names the address the operator configured with -ip, not the one the
+// control connection arrived on, which behind NAT is a private one.
+func TestFTPPassiveAddress(t *testing.T) {
+	t.Parallel()
+
+	const (
+		public = "203.0.113.7"
+		other  = "2001:db8::1"
+		ftps   = "FTPS"
+	)
+
+	for _, testCase := range []struct {
+		name string
+		ips  []string
+		want string // the advertised host, or "" when PASV is refused
+	}{
+		{name: "no address configured keeps the local one", ips: nil, want: "127.0.0.1"},
+		{name: "configured address", ips: []string{public}, want: public},
+		{name: "configured address in IPv4-mapped form", ips: []string{"::ffff:" + public}, want: public},
+		{name: "first IPv4 address", ips: []string{other, public, "203.0.113.8"}, want: public},
+		{name: "local address is configured", ips: []string{public, "127.0.0.1"}, want: "127.0.0.1"},
+		{name: "local address in IPv4-mapped form", ips: []string{public, "::ffff:127.0.0.1"}, want: "127.0.0.1"},
+		{name: "only IPv6 addresses configured", ips: []string{other}, want: ""},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			ips := make([]net.IP, 0, len(testCase.ips))
+			for _, ip := range testCase.ips {
+				ips = append(ips, net.ParseIP(ip))
+			}
+
+			srv := newFTPTestServer(t, ips...)
+			ftpAddr, ftpsAddr := startFTPTestServer(t, srv, generateSelfSignedTLSConfig(t))
+
+			for name, addr := range map[string]string{"FTP": ftpAddr, ftps: ftpsAddr} {
+				client := loginFTPTest(t, addr, name == ftps)
+
+				if testCase.want != "" {
+					host, _ := client.passive(t, "PASV")
+					require.Equal(t, testCase.want, host, name)
+
+					continue
+				}
+
+				// EPSV carries no address, so it still works.
+				reply := client.send(t, 421, "PASV")
+				require.NotContains(t, reply, "127.0.0.1", name)
+				require.NotContains(t, reply, other, name)
+				client.passive(t, "EPSV")
+			}
+		})
+	}
+}
+
+// PASV cannot carry an IPv6 address, so an IPv6 control connection is refused
+// whatever -ip says, and EPSV works.
+func TestFTPPassiveIPv6Control(t *testing.T) {
+	t.Parallel()
+
+	const public = "203.0.113.7"
+
+	var lc net.ListenConfig
+
+	probe, err := lc.Listen(context.Background(), "tcp", "[::1]:0")
+	if err != nil {
+		t.Skip("no IPv6 loopback")
+	}
+
+	require.NoError(t, probe.Close())
+
+	srv := newFTPTestServer(t, net.ParseIP(public))
+	srv.options.ListenIP = "::1"
+	addr, _ := startFTPTestServer(t, srv, nil)
+
+	client := loginFTPTest(t, addr, false)
+	require.NotContains(t, client.send(t, 421, "PASV"), public)
+	client.passive(t, "EPSV")
 }
 
 // A flood of control connections waits in the accept queue instead of each
