@@ -80,6 +80,132 @@ func TestDefaultConfigPathDoesNotNeedWritableHome(t *testing.T) {
 	require.Equal(t, want, DefaultConfigPath("interactsh-client"))
 }
 
+// The default file must be merged when -config names it, however the operator
+// spells it, because goflags itself reads a different file in several
+// environments.
+func TestMergeConfigFileLoadsDefaultFile(t *testing.T) { //nolint:paralleltest // goflags global state
+	dir := t.TempDir()
+	def := filepath.Join(dir, ".config", "tool", "config.yaml")
+	writeFile(t, def, "token: from-file\n")
+
+	sep := string(filepath.Separator)
+	for name, path := range map[string]string{ //nolint:paralleltest // goflags global state
+		"default":    def,
+		"equivalent": filepath.Dir(def) + sep + "." + sep + "config.yaml",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var (
+				token   string
+				domains goflags.StringSlice
+			)
+
+			require.NoError(t, MergeConfigFile(newTestFlagSet(&token, &domains), path, def))
+			require.Equal(t, "from-file", token)
+		})
+	}
+}
+
+func TestMergeConfigFileSkipsMissingDefault(t *testing.T) { //nolint:paralleltest // goflags global state
+	def := filepath.Join(t.TempDir(), ".config", "tool", "config.yaml")
+
+	var (
+		token   string
+		domains goflags.StringSlice
+	)
+
+	require.NoError(t, MergeConfigFile(newTestFlagSet(&token, &domains), def, def))
+	require.Empty(t, token)
+}
+
+func TestMergeConfigFileWithoutDefault(t *testing.T) { //nolint:paralleltest // goflags global state
+	var (
+		token   string
+		domains goflags.StringSlice
+	)
+
+	require.NoError(t, MergeConfigFile(newTestFlagSet(&token, &domains), "", ""))
+}
+
+// A path the operator typed must exist and be readable.
+func TestMergeConfigFileMissingExplicitPathFails(t *testing.T) { //nolint:paralleltest // goflags global state
+	dir := t.TempDir()
+	typo, def := filepath.Join(dir, "typo.yaml"), filepath.Join(dir, "default.yaml")
+
+	var (
+		token   string
+		domains goflags.StringSlice
+	)
+
+	require.Error(t, MergeConfigFile(newTestFlagSet(&token, &domains), typo, def))
+}
+
+// An existing default file that cannot be read must be an error: skipping it
+// would drop its token and turn authentication off.
+func TestMergeConfigFileUnreadableDefaultFails(t *testing.T) { //nolint:paralleltest // goflags global state
+	skipWithoutUnixPermissions(t)
+
+	t.Run("file", func(t *testing.T) { //nolint:paralleltest // goflags global state
+		def := filepath.Join(t.TempDir(), "tool", "config.yaml")
+		writeFile(t, def, "token: from-file\n")
+		chmod(t, def, 0)
+
+		var (
+			token   string
+			domains goflags.StringSlice
+		)
+
+		require.Error(t, MergeConfigFile(newTestFlagSet(&token, &domains), def, def))
+	})
+	t.Run("directory", func(t *testing.T) { //nolint:paralleltest // goflags global state
+		def := filepath.Join(t.TempDir(), "tool", "config.yaml")
+		writeFile(t, def, "token: from-file\n")
+		chmod(t, filepath.Dir(def), 0)
+
+		var (
+			token   string
+			domains goflags.StringSlice
+		)
+
+		require.Error(t, MergeConfigFile(newTestFlagSet(&token, &domains), def, def))
+	})
+}
+
+// goflags reads one config file during Parse and the commands read -config
+// again afterwards. When both are the same file, list values must not double.
+func TestMergeConfigFileTwiceKeepsListsSingle(t *testing.T) { //nolint:paralleltest // goflags global state
+	def := filepath.Join(t.TempDir(), "config.yaml")
+	writeFile(t, def, "domain:\n  - a.test\n  - b.test\ntoken: from-file\n")
+
+	var (
+		token   string
+		domains goflags.StringSlice
+	)
+
+	flagSet := newTestFlagSet(&token, &domains)
+	flagSet.SetConfigFilePath(def)
+	require.NoError(t, flagSet.Parse("-noop"))
+	require.NoError(t, MergeConfigFile(flagSet, def, def))
+	require.Equal(t, goflags.StringSlice{"a.test", "b.test"}, domains)
+	require.Equal(t, "from-file", token)
+}
+
+func TestMergeConfigFileKeepsCommandLinePrecedence(t *testing.T) { //nolint:paralleltest // goflags global state
+	def := filepath.Join(t.TempDir(), "config.yaml")
+	writeFile(t, def, "domain: [file.test]\ntoken: from-file\n")
+
+	var (
+		token   string
+		domains goflags.StringSlice
+	)
+
+	flagSet := newTestFlagSet(&token, &domains)
+	flagSet.SetConfigFilePath(os.DevNull)
+	require.NoError(t, flagSet.Parse("-t", "from-cli", "-d", "cli.test"))
+	require.NoError(t, MergeConfigFile(flagSet, def, def))
+	require.Equal(t, "from-cli", token)
+	require.Equal(t, goflags.StringSlice{"cli.test"}, domains)
+}
+
 // Without a home or config directory goflags falls back to a config file
 // under the working directory: it reads whatever is planted there and creates
 // one when missing.

@@ -143,10 +143,9 @@ func main() {
 		}
 	}
 
-	if fileutil.FileExists(cliOptions.Config) {
-		if err := flagSet.MergeConfigFile(cliOptions.Config); err != nil {
-			gologger.Fatal().Msgf("Could not read config: %s\n", err)
-		}
+	mergeErr := runner.MergeConfigFile(flagSet, cliOptions.Config, defaultConfigLocation)
+	if mergeErr != nil {
+		gologger.Fatal().Msgf("Could not read config: %s\n", mergeErr)
 	}
 	if err := checkPollInterval(cliOptions.PollInterval); err != nil {
 		gologger.Fatal().Msgf("%s\n", err)

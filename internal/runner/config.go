@@ -2,6 +2,8 @@
 package runner
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -49,4 +51,27 @@ func PrepareConfig(flagSet *goflags.FlagSet) {
 	if err != nil || !filepath.IsAbs(dir) {
 		flagSet.SetConfigFilePath(os.DevNull)
 	}
+}
+
+// MergeConfigFile merges the -config file after Parse. goflags reads
+// <config dir>/<binary name>/config.yaml, which differs from defaultPath on
+// macOS, with XDG_CONFIG_HOME set, and for a renamed binary, so Parse alone can
+// miss the default file. Merging a file twice does not change the result.
+//
+// Only a missing defaultPath is skipped. An unreadable file is an error, since
+// skipping it would drop its token.
+func MergeConfigFile(flagSet *goflags.FlagSet, path, defaultPath string) error {
+	if path == "" {
+		return nil
+	}
+
+	if path == defaultPath {
+		_, err := os.Stat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+	}
+
+	//nolint:wrapcheck // goflags names the file in its error
+	return flagSet.MergeConfigFile(path)
 }

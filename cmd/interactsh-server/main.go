@@ -29,7 +29,6 @@ import (
 	"github.com/projectdiscovery/interactsh/pkg/server/acme"
 	"github.com/projectdiscovery/interactsh/pkg/settings"
 	"github.com/projectdiscovery/interactsh/pkg/storage"
-	folderutil "github.com/projectdiscovery/utils/folder"
 	iputil "github.com/projectdiscovery/utils/ip"
 	stringsutil "github.com/projectdiscovery/utils/strings"
 	updateutils "github.com/projectdiscovery/utils/update"
@@ -37,13 +36,14 @@ import (
 
 var (
 	healthcheck           bool
-	defaultConfigLocation = filepath.Join(folderutil.HomeDirOrDefault("."), ".config/interactsh-server/config.yaml")
+	defaultConfigLocation = runner.DefaultConfigPath("interactsh-server") //nolint:gochecknoglobals // existing variable
 	pprofServerAddress    = "127.0.0.1:8086"
 )
 
 func main() {
 	cliOptions := &options.CLIServerOptions{}
 	flagSet := goflags.NewFlagSet()
+	runner.PrepareConfig(flagSet)
 	flagSet.SetDescription(`Interactsh server - Go client to configure and host interactsh server.`)
 
 	flagSet.CreateGroup("input", "Input",
@@ -152,10 +152,9 @@ func main() {
 		}
 	}
 
-	if cliOptions.Config != defaultConfigLocation {
-		if err := flagSet.MergeConfigFile(cliOptions.Config); err != nil {
-			gologger.Fatal().Msgf("Could not read config: %s\n", err)
-		}
+	mergeErr := runner.MergeConfigFile(flagSet, cliOptions.Config, defaultConfigLocation)
+	if mergeErr != nil {
+		gologger.Fatal().Msgf("Could not read config: %s\n", mergeErr)
 	}
 
 	if len(cliOptions.Domains) == 0 {
