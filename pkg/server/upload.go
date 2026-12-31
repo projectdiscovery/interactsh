@@ -315,27 +315,25 @@ func (s *UploadStore) Stage(correlationID, name string, data []byte, existingSiz
 	}
 
 	// Reserve space before writing. existingSize is what this name already
-	// occupies, since overwriting replaces rather than adds.
+	// occupies, since overwriting replaces rather than adds. The cap applies even
+	// when delta <= 0: leftover temp files stay charged, so the total can already
+	// exceed it.
 	delta := size - existingSize
-	if delta > 0 {
-		if s.totalBytes.Add(delta) > s.maxTotal {
-			s.totalBytes.Add(-delta)
-			return nil, uploadErr(UploadErrOutOfSpace, "server upload capacity exhausted")
-		}
-	} else {
-		s.totalBytes.Add(delta)
+	if s.totalBytes.Add(delta) > s.maxTotal {
+		s.totalBytes.Add(-delta)
+
+		return nil, uploadErr(UploadErrOutOfSpace, "server upload capacity exhausted")
 	}
 
-	release := func() { s.totalBytes.Add(-delta) }
-
 	if err := s.rootFS.MkdirAll(dir, uploadSessionDirPerm); err != nil {
-		release()
+		s.totalBytes.Add(-delta)
 		return nil, errors.Wrap(err, "could not create session directory")
 	}
 
 	tmp := filepath.Join(dir, ".upload-"+xid.New().String())
 	if err := s.rootFS.WriteFile(tmp, data, uploadFilePerm); err != nil {
-		release()
+		// A failed write can leave a partial file behind.
+		s.discardTemp(tmp, size, delta)
 		return nil, errors.Wrap(err, "could not write uploaded file")
 	}
 
@@ -369,7 +367,8 @@ func (s *UploadStore) Commit(st *stagedUpload) error {
 	return nil
 }
 
-// Abort discards a staged file and releases its reservation.
+// Abort discards a staged file and releases its reservation. A file that
+// cannot be removed stays charged, because it is still on disk.
 //
 // A file that was never committed is only a temp file, so it goes without
 // question. A committed one is a narrower case -- a later rename in the same
@@ -380,10 +379,7 @@ func (s *UploadStore) Commit(st *stagedUpload) error {
 // session's files.
 func (s *UploadStore) Abort(st *stagedUpload) {
 	if !st.committed {
-		if err := s.rootFS.Remove(st.tmp); err != nil && !os.IsNotExist(err) {
-			gologger.Debug().Msgf("Could not remove staged upload %s: %s\n", st.tmp, err)
-		}
-		s.totalBytes.Add(-st.delta)
+		s.discardTemp(st.tmp, st.size, st.delta)
 		return
 	}
 	if st.overwrites {
@@ -461,6 +457,23 @@ func (s *UploadStore) RemoveSession(correlationID string) {
 	default:
 		gologger.Debug().Msgf("Upload delete queue full, leaving %s to the janitor\n", correlationID)
 	}
+}
+
+// discardTemp removes a temporary file and releases its reservation, delta.
+//
+// delta is the net change a replacement makes, not the temporary file's size. If
+// the removal fails the file still occupies size bytes, so those are charged
+// instead, which is also what the sweep counts.
+func (s *UploadStore) discardTemp(tmp string, size, delta int64) {
+	err := s.rootFS.Remove(tmp)
+	if err != nil && !os.IsNotExist(err) {
+		gologger.Debug().Msgf("Could not remove staged upload %s: %s\n", tmp, err)
+		s.totalBytes.Add(size - delta)
+
+		return
+	}
+
+	s.totalBytes.Add(-delta)
 }
 
 // removeSessionNow deletes a session directory synchronously.
