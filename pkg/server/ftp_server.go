@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,6 +50,7 @@ type FTPServer struct {
 	ftpServer        *ftpPort
 	mu               sync.Mutex
 	ftpsServer       *ftpPort
+	done             chan struct{} // closed by Close
 	maxConns         int
 	handshakeTimeout time.Duration
 }
@@ -59,6 +61,7 @@ func NewFTPServer(options *Options) (*FTPServer, error) {
 		options:          options,
 		maxConns:         ftpMaxConns,
 		handshakeTimeout: ftpHandshakeTimeout,
+		done:             make(chan struct{}),
 	}
 
 	ftpFolder := options.FTPDirectory
@@ -114,7 +117,9 @@ func NewFTPServer(options *Options) (*FTPServer, error) {
 	return server, nil
 }
 
-// ListenAndServe listens on ftp and/or ftps ports for the server.
+// ListenAndServe listens on ftp and/or ftps ports for the server. A port reports
+// true on its alive channel once it is open, and false if it stops without
+// Close. After Close, it opens no port.
 func (h *FTPServer) ListenAndServe(tlsConfig *tls.Config, ftpAlive chan bool, ftpsAlive chan bool) {
 	go func() {
 		if tlsConfig == nil {
@@ -135,27 +140,69 @@ func (h *FTPServer) ListenAndServe(tlsConfig *tls.Config, ftpAlive chan bool, ft
 		}
 		h.mu.Unlock()
 
-		ftpsAlive <- true
-		if err := ftps.ListenAndServe(); err != nil {
-			gologger.Error().Msgf("Could not serve ftp on tls: %s\n", err)
-			ftpsAlive <- false
-		}
+		h.serve(ftps, ftpsAlive, "ftp on tls")
 	}()
 
-	ftpAlive <- true
-	if err := h.ftpServer.ListenAndServe(); err != nil {
-		gologger.Error().Msgf("Could not serve ftp on port %d: %s\n", h.options.FtpPort, err)
-		ftpAlive <- false
+	h.serve(h.ftpServer, ftpAlive, "ftp on port "+strconv.Itoa(h.options.FtpPort))
+}
+
+// Close stops the FTP and FTPS ports, and keeps them from opening later. Clients
+// that are already connected stay connected. It is safe to call again.
+func (h *FTPServer) Close() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	select {
+	case <-h.done:
+	default:
+		close(h.done)
+	}
+
+	_ = h.ftpServer.Stop()
+	if h.ftpsServer != nil {
+		_ = h.ftpsServer.Stop()
 	}
 }
 
-func (h *FTPServer) Close() {
-	_ = h.ftpServer.Stop()
+// errFTPClosed is why listen opens no port after Close. It is not a failure.
+var errFTPClosed = errors.New("the server is closed")
+
+// serve opens a port, reports it on alive, and serves it until Close.
+func (h *FTPServer) serve(port *ftpPort, alive chan<- bool, name string) {
+	err := h.listen(port)
+	if err == nil {
+		h.report(alive, true)
+
+		err = port.Serve()
+	}
+
+	if err != nil && !errors.Is(err, errFTPClosed) {
+		gologger.Error().Msgf("Could not serve %s: %s\n", name, err)
+		h.report(alive, false)
+	}
+}
+
+// listen opens a port unless the server is closed. It holds mu: a Close that
+// runs after it finds the port open and stops it, and one that runs before
+// makes it fail.
+func (h *FTPServer) listen(port *ftpPort) error {
 	h.mu.Lock()
-	ftps := h.ftpsServer
-	h.mu.Unlock()
-	if ftps != nil {
-		_ = ftps.Stop()
+	defer h.mu.Unlock()
+
+	select {
+	case <-h.done:
+		return errFTPClosed
+	default:
+		return port.Listen()
+	}
+}
+
+// report sends to alive unless the server is closed, so that no report waits
+// forever for a reader that has gone.
+func (h *FTPServer) report(alive chan<- bool, up bool) {
+	select {
+	case alive <- up:
+	case <-h.done:
 	}
 }
 
@@ -234,7 +281,8 @@ func (h *FTPServer) correlationIDFromPath(dstPath string) string {
 }
 
 // ftpPort is an ftpserverlib server and its driver. ftpserverlib can cap
-// connections only on a listener it is given, so ListenAndServe binds first.
+// connections only on a listener it is given, so Listen binds first. The embedded
+// ListenAndServe binds a port without that cap, so nothing may call it.
 type ftpPort struct {
 	*ftpserver.FtpServer
 
@@ -245,7 +293,8 @@ func newFTPPort(driver *ftpDriver) *ftpPort {
 	return &ftpPort{FtpServer: ftpserver.NewFtpServer(driver), driver: driver}
 }
 
-func (p *ftpPort) ListenAndServe() error {
+// Listen opens the port. Serve then accepts on it.
+func (p *ftpPort) Listen() error {
 	listener, err := p.driver.listen()
 	if err != nil {
 		return err
@@ -253,7 +302,7 @@ func (p *ftpPort) ListenAndServe() error {
 
 	p.driver.listener = listener
 
-	return p.FtpServer.ListenAndServe() //nolint:wrapcheck // the caller logs it as it is
+	return p.FtpServer.Listen() //nolint:wrapcheck // the caller logs it as it is
 }
 
 // ftpDriver serves one FTP port. Any login succeeds: recording it is the point.
@@ -263,8 +312,7 @@ type ftpDriver struct {
 	port   int
 	// tlsConfig is set on the implicit-TLS port and nil on plain FTP.
 	tlsConfig func() (*tls.Config, error)
-	// listener is set by ftpPort.ListenAndServe, before ftpserverlib reads the
-	// settings.
+	// listener is set by ftpPort.Listen, before ftpserverlib reads the settings.
 	listener net.Listener
 }
 
