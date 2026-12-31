@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -363,5 +364,116 @@ func TestUploadStoreRejectsUnwritableDirectory(t *testing.T) {
 		entries, err := os.ReadDir(filepath.Join(dir, uploadsDirName))
 		require.NoError(t, err)
 		require.Empty(t, entries, "the probe file must not be left behind")
+	})
+}
+
+// skipUnlessPermissionsEnforced skips tests that inject a filesystem failure
+// by removing permissions from a directory.
+func skipUnlessPermissionsEnforced(t *testing.T) {
+	t.Helper()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not enforce Unix permission bits")
+	}
+
+	if os.Geteuid() == 0 {
+		t.Skip("running as root bypasses the permission bits this test relies on")
+	}
+}
+
+func setDirMode(t *testing.T, dir string, mode os.FileMode) {
+	t.Helper()
+	require.NoError(t, os.Chmod(dir, mode))
+}
+
+// chmodForTest changes dir's mode and restores 0o700 when the test ends, so
+// t.TempDir can clean it up.
+func chmodForTest(t *testing.T, dir string, mode os.FileMode) {
+	t.Helper()
+	setDirMode(t, dir, mode)
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) }) //nolint:gosec // a directory cannot be entered without its search bit
+}
+
+// A sweep that cannot read a session directory has not found it empty, so it
+// must keep the previous total.
+func TestUploadStoreSweepKeepsTotalWhenSessionUnreadable(t *testing.T) {
+	t.Parallel()
+	skipUnlessPermissionsEnforced(t)
+
+	for _, testCase := range []struct {
+		name string
+		age  time.Duration
+	}{
+		{"live session", 0},
+		{"expired session whose removal also fails", 2 * time.Hour},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			store := newTestUploadStore(t, func(o *Options) { o.UploadTTL = time.Hour })
+			id := newCorrelationID(t)
+			_, _, err := store.Save(id, "a.bin", make([]byte, 100), 0)
+			require.NoError(t, err)
+			require.EqualValues(t, 100, store.totalBytes.Load())
+
+			dir := store.sessionDir(id)
+
+			if testCase.age > 0 {
+				old := time.Now().Add(-testCase.age)
+				require.NoError(t, os.Chtimes(dir, old, old))
+			}
+
+			chmodForTest(t, dir, 0)
+
+			store.sweep()
+			require.EqualValues(t, 100, store.totalBytes.Load(),
+				"a directory the sweep could not read still holds its bytes")
+
+			// Once it is readable again the recount works as before.
+			setDirMode(t, dir, 0o700)
+			store.totalBytes.Store(999)
+			store.sweep()
+
+			if testCase.age > 0 {
+				require.NoDirExists(t, dir)
+				require.Zero(t, store.totalBytes.Load())
+			} else {
+				require.EqualValues(t, 100, store.totalBytes.Load())
+			}
+		})
+	}
+}
+
+// rootFS.FS() accepts only fs.ValidPath names, so a name built with
+// filepath.Join would fail every measurement on Windows.
+func TestUploadStoreMeasuresThroughFS(t *testing.T) {
+	t.Parallel()
+
+	store := newTestUploadStore(t, nil)
+	sessionID := newCorrelationID(t)
+	_, _, err := store.Save(sessionID, "a.bin", make([]byte, 100), 0)
+	require.NoError(t, err)
+
+	rel := store.sessionPath(sessionID)
+	require.True(t, fs.ValidPath(rel), "%q is not a valid fs.FS name", rel)
+
+	size, err := store.dirSize(rel)
+	require.NoError(t, err)
+	require.EqualValues(t, 100, size)
+
+	t.Run("vanished directory is empty, not a failure", func(t *testing.T) {
+		t.Parallel()
+
+		size, err := store.dirSize(store.sessionPath(newCorrelationID(t)))
+		require.NoError(t, err)
+		require.Zero(t, size)
+	})
+
+	t.Run("unreadable directory is a failure", func(t *testing.T) {
+		t.Parallel()
+		skipUnlessPermissionsEnforced(t)
+		chmodForTest(t, store.sessionDir(sessionID), 0)
+		_, err := store.dirSize(rel)
+		require.Error(t, err)
 	})
 }
