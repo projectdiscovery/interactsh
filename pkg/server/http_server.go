@@ -366,13 +366,7 @@ func (h *HTTPServer) defaultHandler(w http.ResponseWriter, req *http.Request) {
 	if stringsutil.HasPrefixI(req.URL.Path, "/s/") && h.staticHandler != nil {
 		if h.options.DynamicResp && len(req.URL.Query()) > 0 {
 			values := req.URL.Query()
-			if headers := values["header"]; len(headers) > 0 {
-				for _, header := range headers {
-					if headerParts := strings.SplitN(header, ":", 2); len(headerParts) == 2 {
-						w.Header().Add(headerParts[0], headerParts[1])
-					}
-				}
-			}
+			addDynamicHeaders(w.Header(), values["header"])
 			if delay := values.Get("delay"); delay != "" {
 				if parsed, err := strconv.Atoi(delay); err == nil && !waitDelay(req, dynamicDelay(parsed)) {
 					return
@@ -486,13 +480,7 @@ func writeStatusParam(w http.ResponseWriter, status string) {
 func writeResponseFromDynamicRequest(w http.ResponseWriter, req *http.Request) {
 	values := req.URL.Query()
 
-	if headers := values["header"]; len(headers) > 0 {
-		for _, header := range headers {
-			if headerParts := strings.SplitN(header, ":", 2); len(headerParts) == 2 {
-				w.Header().Add(headerParts[0], headerParts[1])
-			}
-		}
-	}
+	addDynamicHeaders(w.Header(), values["header"])
 	if delay := values.Get("delay"); delay != "" {
 		parsed, _ := strconv.Atoi(delay)
 		if !waitDelay(req, dynamicDelay(parsed)) {
@@ -514,6 +502,31 @@ func writeResponseFromDynamicRequest(w http.ResponseWriter, req *http.Request) {
 	if b64_body := values.Get("b64_body"); b64_body != "" {
 		decodedBytes, _ := base64.StdEncoding.DecodeString(string([]byte(b64_body)))
 		_, _ = w.Write(decodedBytes)
+	}
+}
+
+// isReservedHeader reports whether name frames the message or manages the
+// connection: Content-Length, Trailer, and the hop-by-hop fields. A
+// requester-chosen value makes the server write more bytes than it announces or
+// hide that it closes the connection, and a pooling proxy then hands the
+// surplus to another client. Proxy-Authenticate is not reserved: a requester may
+// test it with status=407.
+func isReservedHeader(name string) bool {
+	switch http.CanonicalHeaderKey(name) {
+	case "Connection", "Content-Length", "Keep-Alive", "Proxy-Connection", "Te", "Trailer", "Transfer-Encoding", "Upgrade":
+		return true
+	}
+
+	return false
+}
+
+// addDynamicHeaders adds the Name:Value pairs of the header query parameter,
+// except the reserved ones. The value is kept as written, blank included.
+func addDynamicHeaders(h http.Header, headers []string) {
+	for _, header := range headers {
+		if name, value, ok := strings.Cut(header, ":"); ok && !isReservedHeader(name) {
+			h.Add(name, value)
+		}
 	}
 }
 
