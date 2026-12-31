@@ -5,6 +5,7 @@ package acme
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -36,14 +37,15 @@ func compareRecords(a, b libdns.Record) bool {
 
 func (r *RecordStore) deleteRecords(recs []libdns.Record) []libdns.Record {
 	var deletedRecords []libdns.Record
-	for i, entry := range r.entries {
+	r.entries = slices.DeleteFunc(r.entries, func(entry libdns.Record) bool {
 		for _, record := range recs {
 			if compareRecords(entry, record) {
 				deletedRecords = append(deletedRecords, record)
-				r.entries = append(r.entries[:i], r.entries[i+1:]...)
+				return true
 			}
 		}
-	}
+		return false
+	})
 	return deletedRecords
 }
 
