@@ -494,7 +494,16 @@ func parseServerURL(value string) (*url.URL, error) {
 	return parsed, nil
 }
 
-// InteractionCallback is a callback function for a reported interaction
+// InteractionCallback is a callback function for a reported interaction.
+//
+// It must not call StopPolling or Close. Both wait until the poll in progress has
+// reported all its interactions, so the call would never return. It must not
+// call UploadFiles either, which blocks while one of them waits.
+//
+// To stop after an interaction, let another goroutine call StopPolling. The
+// callback must not wait for that goroutine, neither to tell it nor to hand it
+// the interaction, because the same poll can run the callback again. Cancel a
+// context, or send to a buffered channel with a default case.
 type InteractionCallback func(*types.Interaction)
 
 // StartPolling the server each duration and returns any events
@@ -660,7 +669,9 @@ func (c *Client) TryGetAsnInfo(interaction *types.Interaction) error {
 	return nil
 }
 
-// StopPolling the interactsh server.
+// StopPolling the interactsh server. It waits for the poll in progress: when it
+// returns, no callback is running and none will start. It never returns when
+// called from the callback itself.
 func (c *Client) StopPolling() error {
 	c.busy.Lock()
 	defer c.busy.Unlock()
@@ -676,7 +687,8 @@ func (c *Client) StopPolling() error {
 }
 
 // Close closes the collaborator client and deregisters from the
-// collaborator server if not explicitly asked by the user.
+// collaborator server if not explicitly asked by the user. Like StopPolling, it
+// never returns when called from the polling callback.
 func (c *Client) Close() error {
 	c.busy.Lock()
 	defer c.busy.Unlock()
