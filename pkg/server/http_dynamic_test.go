@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -220,4 +221,41 @@ func TestAddDynamicHeadersKeepsValues(t *testing.T) {
 	got := http.Header{}
 	addDynamicHeaders(got, []string{"x-a: v", "X-A:w:z", "no colon", "CONNECTION:close"})
 	require.Equal(t, http.Header{"X-A": {" v", "w:z"}}, got)
+}
+
+// The Content-Type of a multipart/byteranges reply is repeated in every part.
+// A requester-sized Content-Type multiplied by the number of ranges is the
+// size of the reply, so such a request gets the whole file. A request for one
+// range, or without a requester-set Content-Type, still gets ranges.
+func TestStaticMultiRangeIgnoredWithRequesterContentType(t *testing.T) {
+	t.Parallel()
+
+	addr := startDynamicHTTPServer(t)
+	multi := "bytes=0-0,1-1,2-2,3-3,4-4"
+
+	t.Run("multi-range with Content-Type", func(t *testing.T) {
+		t.Parallel()
+
+		long := "text/" + strings.Repeat("a", 8<<10)
+		replies, raw := roundTrips(t, addr, multi, "/s/f.txt?"+headerQuery("Content-Type: "+long))
+		require.Equal(t, http.StatusOK, replies[0].status)
+		require.Equal(t, fileBody, replies[0].body)
+		// One copy of the Content-Type in the header, not one per range.
+		require.Less(t, len(raw), 2*len(long))
+	})
+	t.Run("single range with Content-Type", func(t *testing.T) {
+		t.Parallel()
+
+		replies, _ := roundTrips(t, addr, "bytes=2-4", "/s/f.txt?"+headerQuery("Content-Type: text/x-test"))
+		require.Equal(t, http.StatusPartialContent, replies[0].status)
+		require.Equal(t, "234", replies[0].body)
+		require.Equal(t, "text/x-test", replies[0].header.Get("Content-Type"))
+	})
+	t.Run("multi-range without Content-Type", func(t *testing.T) {
+		t.Parallel()
+
+		replies, _ := roundTrips(t, addr, multi, "/s/f.txt?"+headerQuery("X-A: 1"))
+		require.Equal(t, http.StatusPartialContent, replies[0].status)
+		require.True(t, strings.HasPrefix(replies[0].header.Get("Content-Type"), "multipart/byteranges"))
+	})
 }

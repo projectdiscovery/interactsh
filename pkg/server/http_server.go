@@ -367,6 +367,12 @@ func (h *HTTPServer) defaultHandler(w http.ResponseWriter, req *http.Request) {
 		if h.options.DynamicResp && len(req.URL.Query()) > 0 {
 			values := req.URL.Query()
 			addDynamicHeaders(w.Header(), values["header"])
+			// http.ServeContent repeats the Content-Type in every part of a
+			// multipart/byteranges reply, so a requester-chosen one would be
+			// multiplied by the number of ranges. Serve the whole file instead.
+			if _, ok := w.Header()["Content-Type"]; ok && strings.Contains(req.Header.Get("Range"), ",") {
+				req.Header.Del("Range")
+			}
 			if delay := values.Get("delay"); delay != "" {
 				if parsed, err := strconv.Atoi(delay); err == nil && !waitDelay(req, dynamicDelay(parsed)) {
 					return
