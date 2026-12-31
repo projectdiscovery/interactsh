@@ -23,7 +23,7 @@ func TestNoteFollowsHostedFileURLs(t *testing.T) {
 		case "/register":
 			_ = json.NewEncoder(w).Encode(&types.RegisterResponse{Message: "registration successful", Capabilities: &types.Capabilities{Upload: true}})
 		case "/upload":
-			_ = json.NewEncoder(w).Encode(&types.UploadResponse{Files: []types.UploadedFileResponse{{Name: "x.dtd", HTTPPath: "/f/x.dtd"}}})
+			_, _ = w.Write([]byte(`{"files":[{"name":"x.dtd","http-path":"/f/x.dtd","ftp-path":"/u/x.dtd"}]}`))
 		default:
 			http.NotFound(w, r)
 		}
