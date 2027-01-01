@@ -1,9 +1,11 @@
 package server
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
@@ -20,20 +22,44 @@ import (
 	ftpserver "github.com/fclairamb/ftpserverlib"
 	"github.com/projectdiscovery/gologger"
 	"github.com/spf13/afero"
+	"golang.org/x/net/netutil" //nolint:depguard // the DNS and HTTP servers cap connections with it too
+)
+
+const (
+	// ftpMaxConns caps the control connections each FTP port serves at once;
+	// further clients wait in the accept queue until one closes. A connection
+	// holds at most one passive data port, so the cap bounds those too. It
+	// stays a constant, not a flag, as dnsTCPMaxConns does.
+	ftpMaxConns = 1024
+	// ftpHandshakeTimeout is how long an FTPS client has to finish the TLS
+	// handshake.
+	ftpHandshakeTimeout = 30 * time.Second
+	// ftpIdleSeconds is how long a control connection may stay idle, as long as
+	// smtpTimeout. The library's 900 lets idle clients hold every slot of
+	// ftpMaxConns for 15 minutes at a time. A much shorter one would close the
+	// connection right after a slow download: the library does not restart the
+	// clock when a transfer ends.
+	ftpIdleSeconds = 300
 )
 
 // FTPServer is a ftp server instance
 type FTPServer struct {
-	options    *Options
-	fs         afero.Fs
-	ftpServer  *ftpserver.FtpServer
-	mu         sync.Mutex
-	ftpsServer *ftpserver.FtpServer
+	options          *Options
+	fs               afero.Fs
+	ftpServer        *ftpPort
+	mu               sync.Mutex
+	ftpsServer       *ftpPort
+	maxConns         int
+	handshakeTimeout time.Duration
 }
 
 // NewFTPServer returns a new TLS & Non-TLS FTP server.
 func NewFTPServer(options *Options) (*FTPServer, error) {
-	server := &FTPServer{options: options}
+	server := &FTPServer{ //nolint:exhaustruct,exhaustruct_v5 // the rest is set below
+		options:          options,
+		maxConns:         ftpMaxConns,
+		handshakeTimeout: ftpHandshakeTimeout,
+	}
 
 	ftpFolder := options.FTPDirectory
 	if ftpFolder == "" {
@@ -56,7 +82,11 @@ func NewFTPServer(options *Options) (*FTPServer, error) {
 	fs := afero.NewReadOnlyFs(afero.NewBasePathFs(afero.NewOsFs(), root))
 	server.fs = fs
 
-	server.ftpServer = ftpserver.NewFtpServer(&ftpDriver{server: server, fs: fs, port: options.FtpPort})
+	server.ftpServer = newFTPPort(&ftpDriver{ //nolint:exhaustruct,exhaustruct_v5 // no TLS config on plain FTP
+		server: server,
+		fs:     fs,
+		port:   options.FtpPort,
+	})
 
 	if options.CertificatePath != "" && options.PrivateKeyPath != "" || len(options.CertFiles) > 0 {
 		// attempt to retrieve certificates for the first domain automatically
@@ -64,7 +94,8 @@ func NewFTPServer(options *Options) (*FTPServer, error) {
 		if len(options.CertFiles) > 0 {
 			certFile, keyFile = options.CertFiles[0].CertPath, options.CertFiles[0].PrivKeyPath
 		}
-		server.ftpsServer = ftpserver.NewFtpServer(&ftpDriver{
+
+		server.ftpsServer = newFTPPort(&ftpDriver{ //nolint:exhaustruct,exhaustruct_v5 // the listener is bound at serve time
 			server: server,
 			fs:     fs,
 			port:   options.FtpsPort,
@@ -94,7 +125,7 @@ func (h *FTPServer) ListenAndServe(tlsConfig *tls.Config, ftpAlive chan bool, ft
 		if ftps == nil {
 			cfg := tlsConfig.Clone()
 			cfg.NextProtos = []string{"ftp"}
-			ftps = ftpserver.NewFtpServer(&ftpDriver{
+			ftps = newFTPPort(&ftpDriver{ //nolint:exhaustruct,exhaustruct_v5 // the listener is bound at serve time
 				server:    h,
 				fs:        h.fs,
 				port:      h.options.FtpsPort,
@@ -202,6 +233,29 @@ func (h *FTPServer) correlationIDFromPath(dstPath string) string {
 	return segment
 }
 
+// ftpPort is an ftpserverlib server and its driver. ftpserverlib can cap
+// connections only on a listener it is given, so ListenAndServe binds first.
+type ftpPort struct {
+	*ftpserver.FtpServer
+
+	driver *ftpDriver
+}
+
+func newFTPPort(driver *ftpDriver) *ftpPort {
+	return &ftpPort{FtpServer: ftpserver.NewFtpServer(driver), driver: driver}
+}
+
+func (p *ftpPort) ListenAndServe() error {
+	listener, err := p.driver.listen()
+	if err != nil {
+		return err
+	}
+
+	p.driver.listener = listener
+
+	return p.FtpServer.ListenAndServe() //nolint:wrapcheck // the caller logs it as it is
+}
+
 // ftpDriver serves one FTP port. Any login succeeds: recording it is the point.
 type ftpDriver struct {
 	server *FTPServer
@@ -209,6 +263,9 @@ type ftpDriver struct {
 	port   int
 	// tlsConfig is set on the implicit-TLS port and nil on plain FTP.
 	tlsConfig func() (*tls.Config, error)
+	// listener is set by ftpPort.ListenAndServe, before ftpserverlib reads the
+	// settings.
+	listener net.Listener
 }
 
 // ftpserverlib finds these extensions by type assertion and silently does
@@ -225,7 +282,8 @@ var errFTPNoTLS = errors.New("TLS is not enabled on this port")
 
 func (d *ftpDriver) GetSettings() (*ftpserver.Settings, error) {
 	settings := &ftpserver.Settings{
-		ListenAddr: formatAddress(d.server.options.ListenIP, d.port),
+		ListenAddr: d.listenAddr(),
+		Listener:   d.listener,
 		// Dialing active-mode data connections from port 20 needs a privilege
 		// the server may not have.
 		ActiveTransferPortNon20: true,
@@ -235,6 +293,7 @@ func (d *ftpDriver) GetSettings() (*ftpserver.Settings, error) {
 		// Seconds a data connection may take to arrive: the 60 that clients
 		// of interactsh have always had, rather than the default 30.
 		ConnectionTimeout: 60,
+		IdleTimeout:       ftpIdleSeconds,
 	}
 	if d.tlsConfig != nil {
 		settings.TLSRequired = ftpserver.ImplicitEncryption
@@ -264,6 +323,59 @@ func (d *ftpDriver) PreAuthUser(cc ftpserver.ClientContext, user string) error {
 func (d *ftpDriver) AuthUser(cc ftpserver.ClientContext, user, pass string) (ftpserver.ClientDriver, error) {
 	d.server.recordInteraction(cc.RemoteAddr().String(), "PASS "+pass+"\nuser "+user+" logged in with password "+pass)
 	return &ftpSession{Fs: d.fs, server: d.server, cc: cc}, nil
+}
+
+func (d *ftpDriver) listenAddr() string {
+	return formatAddress(d.server.options.ListenIP, d.port)
+}
+
+// listen binds the port behind the connection cap. ftpserverlib wraps a
+// listener in TLS only when it creates the listener, so this does it for the
+// implicit-TLS port.
+func (d *ftpDriver) listen() (net.Listener, error) {
+	var lc net.ListenConfig
+
+	listener, err := lc.Listen(context.Background(), "tcp", d.listenAddr())
+	if err != nil {
+		return nil, err //nolint:wrapcheck // the error names the address already
+	}
+
+	listener = netutil.LimitListener(listener, d.server.maxConns)
+	if d.tlsConfig == nil {
+		return listener, nil
+	}
+
+	tlsConfig, err := d.tlsConfig()
+	if err != nil {
+		_ = listener.Close()
+
+		return nil, err
+	}
+
+	listener = &handshakeListener{Listener: listener, timeout: d.server.handshakeTimeout}
+
+	return tls.NewListener(listener, tlsConfig), nil
+}
+
+// handshakeListener gives each accepted connection a deadline. ftpserverlib
+// starts the TLS handshake by writing the banner, before it arms any timeout,
+// so a silent client would hold its slot for good. The first command read
+// replaces the deadline with the idle timeout.
+type handshakeListener struct {
+	net.Listener
+
+	timeout time.Duration
+}
+
+func (l *handshakeListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err //nolint:wrapcheck // ftpserverlib tells a closed listener by the error's type
+	}
+
+	_ = conn.SetDeadline(time.Now().Add(l.timeout))
+
+	return conn, nil
 }
 
 // ftpSession is the file system a logged-in client sees: the FTP root,
