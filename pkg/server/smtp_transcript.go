@@ -30,6 +30,13 @@ func (l transcriptListener) Accept() (net.Conn, error) {
 
 // transcriptConn keeps the command lines a client sends, without message
 // bodies. go-smtp reads a BDAT message in another goroutine, so mu guards it.
+//
+// A session takes the transcript when it has read a whole message, but go-smtp
+// reads the socket ahead of its parser, and a client may pipeline the next
+// message behind the end of the current one. Read therefore never hands out
+// bytes past the end of a message in one call, and holds them back until
+// go-smtp asks for more, which it does only after the session took the
+// transcript. The held bytes are recorded when they are handed out.
 type transcriptConn struct {
 	net.Conn
 	mu     sync.Mutex
@@ -37,6 +44,11 @@ type transcriptConn struct {
 	lines  []byte
 	inData bool
 	skip   int64
+	// lastChunk is set while skip counts the last chunk of a BDAT message.
+	lastChunk bool
+	// held is read from the socket but not handed out yet, at most one Read
+	// buffer. Only Read uses it, and go-smtp reads from one goroutine.
+	held []byte
 	// pending counts the lines read that go-smtp has not replied to yet, and
 	// dataReply is the position of the DATA reply among them, 0 if none. A
 	// pipelining client sends MAIL, RCPT and DATA before any reply.
@@ -45,9 +57,23 @@ type transcriptConn struct {
 }
 
 func (c *transcriptConn) Read(p []byte) (int, error) {
+	if len(c.held) > 0 {
+		used := c.record(p[:copy(p, c.held)])
+		c.held = c.held[used:]
+
+		return used, nil
+	}
+
 	n, err := c.Conn.Read(p)
-	c.record(p[:n])
-	return n, err
+
+	used := c.record(p[:n])
+	if used < n {
+		// The error, if any, shows again on the next socket read.
+		c.held = append(c.held, p[used:n]...)
+		err = nil
+	}
+
+	return used, err
 }
 
 func (c *transcriptConn) Write(p []byte) (int, error) {
@@ -75,25 +101,45 @@ func (c *transcriptConn) replied(p []byte) {
 	}
 }
 
-func (c *transcriptConn) record(p []byte) {
+// record adds data to the transcript, up to the end of a message, and returns
+// how many bytes it used.
+func (c *transcriptConn) record(data []byte) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for len(p) > 0 {
+
+	total := len(data)
+
+	for len(data) > 0 {
 		if c.skip > 0 {
-			n := min(c.skip, int64(len(p)))
+			n := min(c.skip, int64(len(data)))
 			c.skip -= n
-			p = p[n:]
+			data = data[n:]
+
+			if c.skip == 0 && c.lastChunk {
+				c.lastChunk = false
+
+				return total - len(data)
+			}
+
 			continue
 		}
-		i := bytes.IndexByte(p, '\n')
-		if i < 0 {
-			c.appendLine(p)
-			return
+
+		eol := bytes.IndexByte(data, '\n')
+		if eol < 0 {
+			c.appendLine(data)
+
+			return total
 		}
-		c.appendLine(p[:i+1])
-		p = p[i+1:]
-		c.endLine()
+
+		c.appendLine(data[:eol+1])
+		data = data[eol+1:]
+
+		if c.endLine() {
+			return total - len(data)
+		}
 	}
+
+	return total
 }
 
 func (c *transcriptConn) appendLine(p []byte) {
@@ -102,31 +148,68 @@ func (c *transcriptConn) appendLine(p []byte) {
 	}
 }
 
-func (c *transcriptConn) endLine() {
+// endLine records the line and reports whether it ends a message: the "." of
+// DATA, or the BDAT command of the last chunk when that chunk is empty.
+func (c *transcriptConn) endLine() bool {
 	line := c.line
 	c.line = c.line[:0]
 	cmd := strings.TrimRight(string(line), "\r\n")
+
 	if c.inData {
-		if cmd == "." {
-			c.inData = false
-			c.pending++
-			c.keep(line)
+		if cmd != "." {
+			return false
 		}
-		return
+
+		c.inData = false
+		c.pending++
+		c.keep(line)
+
+		return true
 	}
+
 	c.keep(line)
 	c.pending++
+
 	verb, arg, _ := strings.Cut(cmd, " ")
 	switch {
 	case strings.EqualFold(verb, "DATA"):
 		c.dataReply = c.pending
 	case strings.EqualFold(verb, "BDAT"):
 		// The chunk follows at once, without waiting for a reply.
-		size, _, _ := strings.Cut(arg, " ")
-		if n, err := strconv.ParseInt(size, 10, 64); err == nil && n > 0 {
-			c.skip = n
+		size, last := parseBdat(arg)
+		if size == 0 {
+			return last
 		}
+
+		c.skip = size
+		c.lastChunk = last
 	}
+
+	return false
+}
+
+// parseBdat returns the size of the chunk that follows a BDAT command and
+// whether it is the last one. It accepts what go-smtp accepts: no chunk follows a
+// command that go-smtp refuses, and the next command must not be taken for one.
+func parseBdat(arg string) (int64, bool) {
+	args := strings.Fields(arg)
+	if len(args) == 0 {
+		return 0, false
+	}
+
+	options := args[1:]
+
+	last := len(options) == 1 && strings.EqualFold(options[0], "LAST")
+	if len(options) > 0 && !last {
+		return 0, false
+	}
+
+	size, err := strconv.ParseUint(args[0], 10, 32)
+	if err != nil {
+		return 0, false
+	}
+
+	return int64(size), last
 }
 
 func (c *transcriptConn) keep(line []byte) {
