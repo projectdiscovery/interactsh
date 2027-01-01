@@ -104,3 +104,74 @@ func TestRedisRemoveConsumerWithoutOffsets(t *testing.T) {
 	require.NoError(t, store.RemoveConsumer("bucket", "a"))
 	require.True(t, mr.Exists(store.dataKey("bucket")), "shared data dropped while a consumer is left")
 }
+
+// TestRedisFixedEvictionExpiresConsumerKeys checks that consumer tracking keys
+// (lastseen, offsets, head) expire with the session under EvictionStrategyFixed
+// instead of persisting in Redis without a TTL.
+func TestRedisFixedEvictionExpiresConsumerKeys(t *testing.T) {
+	const ttl = 200 * time.Millisecond
+	mr := miniredis.RunT(t)
+	store, err := NewRedis(&RedisOptions{
+		Client:                redis.NewClient(&redis.Options{Addr: mr.Addr()}),
+		EvictionTTL:           ttl,
+		EvictionStrategy:      EvictionStrategyFixed,
+		MaxSharedInteractions: 1,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	require.NoError(t, store.SetID("fixed-bucket"))
+	require.NoError(t, store.AddInteractionWithId("fixed-bucket", []byte("one")))
+	require.NoError(t, store.AddInteractionWithId("fixed-bucket", []byte("two")))
+
+	// Polling creates lastseen, offsets, and (because total > maxBuffer) head.
+	unseen, err := store.GetInteractionsWithIdForConsumer("fixed-bucket", "c1")
+	require.NoError(t, err)
+	require.Len(t, unseen, 2)
+
+	mr.FastForward(ttl * 2)
+
+	require.False(t, mr.Exists(store.metaKey("fixed-bucket")), "meta key should have expired")
+	require.False(t, mr.Exists(store.lastSeenKey("fixed-bucket")), "lastseen key leaked without TTL under fixed eviction")
+	require.False(t, mr.Exists(store.offsetsKey("fixed-bucket")), "offsets key leaked without TTL under fixed eviction")
+	require.False(t, mr.Exists(store.headKey("fixed-bucket")), "head key leaked without TTL under fixed eviction")
+}
+
+// TestRedisFixedEvictionSetIDRenewsConsumerKeys checks that calling SetID on an
+// existing bucket under fixed eviction renews consumer tracking key TTLs along
+// with metaKey so consumer state does not expire while metaKey stays alive.
+func TestRedisFixedEvictionSetIDRenewsConsumerKeys(t *testing.T) {
+	const ttl = 300 * time.Millisecond
+	mr := miniredis.RunT(t)
+	store, err := NewRedis(&RedisOptions{
+		Client:                redis.NewClient(&redis.Options{Addr: mr.Addr()}),
+		EvictionTTL:           ttl,
+		EvictionStrategy:      EvictionStrategyFixed,
+		MaxSharedInteractions: 1,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	require.NoError(t, store.SetID("renew-bucket"))
+	require.NoError(t, store.AddInteractionWithId("renew-bucket", []byte("one")))
+	require.NoError(t, store.AddInteractionWithId("renew-bucket", []byte("two")))
+
+	unseen, err := store.GetInteractionsWithIdForConsumer("renew-bucket", "c1")
+	require.NoError(t, err)
+	require.Len(t, unseen, 2)
+
+	mr.FastForward(200 * time.Millisecond)
+	require.NoError(t, store.SetID("renew-bucket"))
+	mr.FastForward(200 * time.Millisecond)
+
+	require.True(t, mr.Exists(store.metaKey("renew-bucket")), "meta key should still be alive after SetID renewal")
+	require.True(t, mr.Exists(store.lastSeenKey("renew-bucket")), "lastseen key expired early after SetID renewal")
+	require.True(t, mr.Exists(store.offsetsKey("renew-bucket")), "offsets key expired early after SetID renewal")
+	require.True(t, mr.Exists(store.headKey("renew-bucket")), "head key expired early after SetID renewal")
+
+	mr.FastForward(200 * time.Millisecond)
+	require.False(t, mr.Exists(store.metaKey("renew-bucket")))
+	require.False(t, mr.Exists(store.lastSeenKey("renew-bucket")))
+	require.False(t, mr.Exists(store.offsetsKey("renew-bucket")))
+	require.False(t, mr.Exists(store.headKey("renew-bucket")))
+}
