@@ -21,7 +21,7 @@ interactsh:
       domain_name: "oast.fun"
     
     oast.online:
-      ansible_host: 167.99.69.236
+      ansible_host: 178.128.87.9
       ansible_user: root
       domain_name: "oast.online"
     
