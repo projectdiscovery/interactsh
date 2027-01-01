@@ -79,7 +79,7 @@ func main() {
 		flagSet.StringVarP(&cliOptions.RedisKeyPrefix, "redis-prefix", "rp", "", "redis key prefix (default \"interactsh:\")"),
 		flagSet.StringVarP(&cliOptions.HeaderServer, "server-header", "csh", "", "custom value of Server header in response"),
 		flagSet.BoolVarP(&cliOptions.NoVersionHeader, "disable-version", "dv", false, "disable publishing interactsh version in response header"),
-		flagSet.SizeVarP(&cliOptions.MaxBodySize, "max-body-size", "mbs", "1mb", "maximum size of an http request body or smtp message kept in an interaction (the rest is dropped)"),
+		flagSet.SizeVarP(&cliOptions.MaxBodySize, "max-body-size", "mbs", "1mb", "maximum size of an http request or response body or smtp message kept in an interaction (the rest is dropped)"),
 		flagSet.IntVarP(&cliOptions.MaxHTTPConnections, "max-http-connections", "mhc", server.DefaultMaxHTTPConnections, "maximum number of simultaneous connections on each of the http and https ports"),
 		flagSet.SizeVarP(&cliOptions.MaxSessionSize, "max-session-size", "mss", "32mb", "maximum size of interactions buffered for a correlation id between polls (not applied with -redis-url)"),
 	)
