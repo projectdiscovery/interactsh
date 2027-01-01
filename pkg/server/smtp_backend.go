@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -29,9 +28,14 @@ func (b *interactshBackend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 	}, nil
 }
 
-// errAbandonedTransaction refuses MAIL on a connection that abandoned a
-// transaction. The 4xx reply makes a sender retry on a new connection.
-var errAbandonedTransaction = errors.New("a transaction was abandoned on this connection, reconnect to send another message")
+// errAbandonedTransaction refuses mail on a connection that abandoned a
+// transaction. The 4xx reply makes a sender retry on a new connection. The code
+// is explicit because go-smtp turns any other error of Data into a 554.
+var errAbandonedTransaction = &smtp.SMTPError{
+	Code:         451, //nolint:mnd // the SMTP reply code
+	EnhancedCode: smtp.EnhancedCode{4, 0, 0},
+	Message:      "a transaction was abandoned on this connection, reconnect to send another message",
+}
 
 // interactshSession accepts all mail and auth, then forwards message bodies
 // to the existing interaction storage path.
@@ -41,8 +45,9 @@ var errAbandonedTransaction = errors.New("a transaction was abandoned on this co
 // goroutine ends, the old result goes to the new transaction and one of the
 // two goroutines blocks for ever, keeping its connection in memory
 // (emersion/go-smtp#326). So once a transaction with recipients is reset
-// before its message was read to the end, the session accepts no further
-// MAIL. mu guards the fields below, which Data reads from that goroutine.
+// before its message was read to the end, or a second MAIL arrives inside it,
+// the session accepts no further mail. mu guards the fields below, which Data
+// reads from that goroutine.
 type interactshSession struct {
 	srv        *SMTPServer
 	remote     net.Addr
@@ -75,6 +80,12 @@ func (s *interactshSession) Auth(mech string) (sasl.Server, error) {
 func (s *interactshSession) Mail(from string, _ *smtp.MailOptions) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// go-smtp accepts MAIL inside an open transaction and keeps its recipients,
+	// who must not receive the next message.
+	if len(s.to) > 0 {
+		s.abandoned = true
+	}
+
 	if s.abandoned {
 		return errAbandonedTransaction
 	}
@@ -85,6 +96,11 @@ func (s *interactshSession) Mail(from string, _ *smtp.MailOptions) error {
 func (s *interactshSession) Rcpt(to string, _ *smtp.RcptOptions) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if s.abandoned {
+		return errAbandonedTransaction
+	}
+
 	s.to = append(s.to, to)
 	return nil
 }
@@ -95,6 +111,14 @@ func (s *interactshSession) Rcpt(to string, _ *smtp.RcptOptions) error {
 // fails it with smtp.ErrDataReset, after a message over MaxBodySize was
 // already recorded.
 func (s *interactshSession) Data(r io.Reader) error {
+	s.mu.Lock()
+	abandoned := s.abandoned
+	s.mu.Unlock()
+
+	if abandoned {
+		return errAbandonedTransaction
+	}
+
 	body, err := io.ReadAll(io.LimitReader(r, s.srv.options.GetMaxBodySize()))
 	if err != nil {
 		return err
