@@ -475,10 +475,13 @@ func waitDelay(req *http.Request, delay time.Duration) bool {
 //	status (response status code)
 //	delay (response time)
 // writeStatusParam writes the status code requested with the status query
-// parameter. Values that are not valid HTTP status codes are ignored, because
-// net/http panics on WriteHeader codes outside 100-999.
+// parameter. Values that cannot be the final status of a response are ignored:
+// net/http panics on WriteHeader codes outside 100-999, and a 1xx code is sent
+// as an interim response, or for 101 as a final one without a body, which
+// leaves the client waiting for a protocol switch that never happens.
 func writeStatusParam(w http.ResponseWriter, status string) {
-	if parsed, err := strconv.Atoi(status); err == nil && parsed >= 100 && parsed <= 999 {
+	parsed, err := strconv.Atoi(status)
+	if err == nil && parsed >= 200 && parsed <= 999 {
 		w.WriteHeader(parsed)
 	}
 }
