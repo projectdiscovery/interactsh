@@ -281,6 +281,11 @@ func (s *StorageRedis) SetID(id string) error {
 	pipe := s.client.TxPipeline()
 	pipe.HSetNX(ctx, s.metaKey(id), "secret", "")
 	s.applyWriteTTL(ctx, pipe, s.metaKey(id))
+	if !s.shouldRefreshTTL() {
+		// Keep existing consumer bookkeeping aligned when SetID renews metaKey.
+		// PEXPIRE is a no-op for keys that do not exist yet.
+		s.applyWriteTTL(ctx, pipe, s.lastSeenKey(id), s.offsetsKey(id), s.headKey(id))
+	}
 	if _, err := pipe.Exec(ctx); err != nil {
 		return fmt.Errorf("redis SetID failed: %w", err)
 	}
