@@ -26,12 +26,12 @@ func New(options Options) (*FileWatcher, error) {
 }
 
 func (f *FileWatcher) Watch() (chan string, error) {
-	tickWatcher := time.NewTicker(f.Options.Interval)
-	f.watcher = tickWatcher
-	out := make(chan string)
 	if !fileutil.FileExists(f.Options.File) {
 		return nil, errors.New("file doesn't exist")
 	}
+	tickWatcher := time.NewTicker(f.Options.Interval)
+	f.watcher = tickWatcher
+	out := make(chan string)
 	go func() {
 		var seenLines sync.Map
 		for range f.watcher.C {
