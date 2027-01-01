@@ -8,10 +8,12 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/goburrow/cache"
@@ -53,6 +55,9 @@ type StorageDB struct {
 	// registered but whose cache insert has not completed yet. Such an id
 	// cannot be expired, so the stale check must not treat it as expired.
 	publishing map[string]struct{}
+	// sessionKeys hands out the number that names the disk records of a
+	// session, see sessionRecordKey.
+	sessionKeys atomic.Uint64
 }
 
 // New creates a new storage instance for interactsh data.
@@ -120,10 +125,7 @@ func (s *StorageDB) onCacheRemoval(key cache.Key, value cache.Value) {
 		}
 		// The handoff from pendingReReg to registered stays inside
 		// registeredMu so a concurrent SetIDPublicKey either sees the id as
-		// taken or publishes first; it can never slip into the gap. The
-		// replacement stays in pendingReReg until the predecessor's disk
-		// records are gone: publishing it first would let an interaction be
-		// written for it and then removed by the cleanup below.
+		// taken or publishes first; it can never slip into the gap.
 		s.pendingMu.Lock()
 		data, pending := s.pendingReReg[k]
 		s.pendingMu.Unlock()
@@ -133,12 +135,14 @@ func (s *StorageDB) onCacheRemoval(key cache.Key, value cache.Value) {
 		s.registeredMu.Unlock()
 	}
 	if s.Options.UseDisk() && s.db != nil {
-		_ = s.db.Delete([]byte(k), &opt.WriteOptions{})
+		if cd, isCorrelation := value.(*CorrelationData); isCorrelation {
+			_ = s.dropSession(cd)
+		}
 		s.deleteSharedRecords(k)
 	}
-	// The predecessor's disk records are gone, so the replacement can take the
-	// id - unless it was cancelled while the cleanup ran, in which case it must
-	// stay gone. Never Put from the cache's event worker: the events channel
+	// The replacement can take the id - unless it was cancelled meanwhile
+	// (RemoveID drops it from pendingReReg), in which case it must stay gone.
+	// Never Put from the cache's event worker: the events channel
 	// (64 entries) can fill under polling load and a blocked send would deadlock
 	// the worker. The expired entry is out of the store, so a detached Put lands
 	// on a fresh slot.
@@ -217,7 +221,7 @@ type registeredEntry struct {
 	// queued, so the id stays reserved (and unusable) until the removal
 	// callback drops this record. Accepting a new registration before then
 	// would put it in the invalidated slot, and the queued removal would delete
-	// the replacement and its stored interactions.
+	// the replacement.
 	removed bool
 }
 
@@ -307,18 +311,6 @@ func (s *StorageDB) SetIDPublicKey(correlationID, secretKey, publicKey string) e
 		AESKey:          aesKey,
 		AESKeyEncrypted: base64.StdEncoding.EncodeToString(ciphertext),
 	}
-	// Clear any stale data from a previous registration (e.g. after cache eviction
-	// and session restore). Old data would be encrypted with a different AES key
-	// and cause decryption failures on the client.
-	if s.Options.UseDisk() {
-		// If this and the predecessor's cleanup both fail, the replacement would
-		// publish over the predecessor's bytes, and every interaction written for
-		// it would be ciphertext it cannot decrypt. Fail the registration instead;
-		// a later attempt can retry the cleanup.
-		if err := s.db.Delete([]byte(correlationID), nil); err != nil {
-			return errors.Wrap(err, "could not clear stale event data")
-		}
-	}
 	if stale {
 		// The expired cache entry's removal is queued but has not run; hand
 		// the replacement to the removal callback instead of publishing over
@@ -380,9 +372,28 @@ func (s *StorageDB) AddInteraction(correlationID string, data []byte) error {
 		if value.dataSize > 0 && value.dataSize+len(data) > s.Options.MaxSessionSize {
 			return ErrSessionBufferFull
 		}
-		existingData, _ := s.db.Get([]byte(correlationID), nil)
-		if err := s.db.Put([]byte(correlationID), AppendMany("\n", existingData, []byte(ct)), nil); err != nil {
+
+		sessionKey := value.diskKey.Load()
+		if sessionKey == 0 {
+			sessionKey = s.sessionKeys.Add(1)
+			value.diskKey.Store(sessionKey)
+		}
+
+		seq := value.diskNext.Load()
+		recordKey := sessionRecordKey(sessionKey, seq)
+
+		err := s.db.Put(recordKey, []byte(ct), nil)
+		if err != nil {
 			return errors.Wrap(err, "could not store event data")
+		}
+
+		value.diskNext.Store(seq + 1)
+
+		// Pairs with dropSession: either it sees the record, or this sees removed.
+		if value.removed.Load() {
+			_ = s.db.Delete(recordKey, nil)
+
+			return ErrCorrelationIdNotFound
 		}
 	} else {
 		value.Lock()
@@ -456,7 +467,9 @@ func (s *StorageDB) GetInteractions(correlationID, secret string) ([]string, str
 	if !secretMatches(value.SecretKey, secret) {
 		return nil, "", errors.New("invalid secret key passed for user")
 	}
-	data, err := s.getInteractions(value, correlationID)
+
+	data, err := s.getInteractions(value)
+
 	return data, value.AESKeyEncrypted, err
 }
 
@@ -710,6 +723,15 @@ func (s *StorageDB) deleteSharedRecords(id string) {
 	}
 }
 
+// sessionRecordKey returns the disk key of interaction seq of the session
+// numbered sessionKey. The server assigns the number, so key order says nothing
+// about correlation-ids. The key is fixed-width hex without a NUL byte, and the
+// keys of shared buckets always contain one (see sharedRecordKey), so the two
+// never collide.
+func sessionRecordKey(sessionKey, seq uint64) []byte {
+	return fmt.Appendf(nil, "%016x%016x", sessionKey, seq)
+}
+
 // RemoveID removes data for a correlation ID and data related to it.
 func (s *StorageDB) RemoveID(correlationID, secret string) error {
 	value, found, wrongType := s.correlationData(correlationID)
@@ -742,7 +764,7 @@ func (s *StorageDB) RemoveID(correlationID, secret string) error {
 	s.pendingMu.Unlock()
 
 	if s.Options.UseDisk() {
-		return s.db.Delete([]byte(correlationID), nil)
+		return s.dropSession(value)
 	}
 	return nil
 }
@@ -802,31 +824,18 @@ func (s *StorageDB) GetCacheItem(token string) (*CorrelationData, error) {
 	return value, nil
 }
 
-func (s *StorageDB) getInteractions(correlationData *CorrelationData, id string) ([]string, error) {
+//nolint:funcorder // the function was here before; only its signature changed
+func (s *StorageDB) getInteractions(correlationData *CorrelationData) ([]string, error) {
 	correlationData.Lock()
 	defer correlationData.Unlock()
 
-	correlationData.dataSize = 0
 	switch {
 	case s.Options.UseDisk():
-		data, err := s.db.Get([]byte(id), nil)
-		if err != nil {
-			if errors.Is(err, leveldb.ErrNotFound) {
-				err = nil
-			}
-			return nil, err
-		}
-		var dataString []string
-		for _, d := range bytes.Split(data, []byte("\n")) {
-			if len(d) == 0 {
-				continue
-			}
-			dataString = append(dataString, string(d))
-		}
-		_ = s.db.Delete([]byte(id), nil)
-		return dataString, nil
+		return s.sessionRecords(correlationData)
 	default:
 		// in memory data
+		correlationData.dataSize = 0
+
 		var errs []error
 		data := correlationData.Data
 		correlationData.Data = nil
@@ -857,6 +866,88 @@ func (s *StorageDB) Close() error {
 		errdbClosed,
 		os.RemoveAll(s.dbpath),
 	)
+}
+
+// sessionRecords returns the interactions stored for a session in the order they
+// were added and deletes them. It reads only the session's own records, and
+// not the disk at all when it has none. The caller holds the session lock.
+func (s *StorageDB) sessionRecords(value *CorrelationData) ([]string, error) {
+	first, next := value.diskFirst.Load(), value.diskNext.Load()
+	if first == next {
+		value.dataSize = 0
+
+		return nil, nil
+	}
+
+	sessionKey := value.diskKey.Load()
+	iter := s.db.NewIterator(&util.Range{
+		Start: sessionRecordKey(sessionKey, first),
+		Limit: sessionRecordKey(sessionKey, next),
+	}, nil)
+
+	defer iter.Release()
+
+	// Counting the records instead of running the iterator dry keeps it from
+	// stepping to the key after the last one, which belongs to another session.
+	data := make([]string, 0, next-first)
+	batch := new(leveldb.Batch)
+
+	for i := first; i < next && iter.Next(); i++ {
+		data = append(data, string(iter.Value()))
+		batch.Delete(iter.Key())
+	}
+
+	err := iter.Error()
+	if err != nil {
+		return nil, errors.Wrap(err, "could not read event data")
+	}
+
+	// If the records cannot be deleted they stay, and stay counted against the
+	// session size, and the next poll returns them again.
+	err = s.db.Write(batch, nil)
+	if err == nil {
+		value.diskFirst.Store(next)
+		value.dataSize = 0
+	}
+
+	return data, nil
+}
+
+// dropSession deletes the records of a removed session without taking the
+// session lock, which UpdateUploads holds while it writes files: it runs on the
+// cache's event goroutine.
+//
+// AddInteraction stores diskNext after its write and then loads removed, and
+// this stores removed and then loads diskNext. Atomics are sequentially
+// consistent, so one sees the other: a record in flight is either inside
+// [first, next) or deleted by its writer. A stale first only repeats deletes,
+// since a poll advances it after deleting.
+func (s *StorageDB) dropSession(value *CorrelationData) error {
+	value.removed.Store(true)
+
+	first, next := value.diskFirst.Load(), value.diskNext.Load()
+	if first >= next {
+		return nil
+	}
+
+	// diskKey is stored before the first record, so it is set when next > 0.
+	sessionKey := value.diskKey.Load()
+	batch := new(leveldb.Batch)
+
+	for seq := first; seq < next; seq++ {
+		batch.Delete(sessionRecordKey(sessionKey, seq))
+	}
+
+	err := s.db.Write(batch, nil)
+	if err != nil {
+		return errors.Wrap(err, "could not delete event data")
+	}
+
+	// RemoveID and the removal callback both drop a session, so record that the
+	// records are gone. The swap fails only if a poll has moved first already.
+	value.diskFirst.CompareAndSwap(first, next)
+
+	return nil
 }
 
 var _ UploadStorage = (*StorageDB)(nil)

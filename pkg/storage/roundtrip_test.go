@@ -486,9 +486,7 @@ func TestCacheEvictionCleansLevelDB(t *testing.T) {
 	require.NoError(t, err)
 
 	// Verify data exists in LevelDB
-	raw, err := db.db.Get([]byte(correlationID), nil)
-	require.NoError(t, err)
-	require.NotEmpty(t, raw)
+	require.Equal(t, 1, countKeys(t, db))
 
 	// GetIfPresent triggers the lazy eviction, and polling it waits for the TTL
 	// to actually pass instead of assuming it did.
@@ -499,8 +497,7 @@ func TestCacheEvictionCleansLevelDB(t *testing.T) {
 
 	// The removal callback deletes the LevelDB entry asynchronously.
 	waitFor(t, 10*time.Second, func() bool {
-		_, getErr := db.db.Get([]byte(correlationID), nil)
-		return getErr != nil
+		return countKeys(t, db) == 0
 	}, "LevelDB entry should be deleted after cache eviction")
 }
 
@@ -693,27 +690,4 @@ func TestCancelReplacementAccountsForTheSession(t *testing.T) {
 	// token and domain entries are not sessions
 	db.cancelReplacement(&CorrelationData{})
 	require.Equal(t, int64(1), removals.Load())
-}
-
-// A registration whose stale-data cleanup fails must not publish over the
-// predecessor's bytes: the replacement could not decrypt what it appended to.
-func TestSetIDPublicKeyReportsStaleCleanupFailure(t *testing.T) {
-	db, err := New(&Options{EvictionTTL: 10 * time.Millisecond, DbPath: t.TempDir()})
-	require.NoError(t, err)
-
-	secret := uuid.New().String()
-	correlationID := xid.New().String()
-	_, pubKey := generateRSAKeyPair(t)
-	require.NoError(t, db.SetIDPublicKey(correlationID, secret, pubKey))
-
-	// let the first registration age out, so the second is a re-registration and
-	// reaches the stale-data cleanup
-	time.Sleep(30 * time.Millisecond)
-
-	// the store can no longer write, so the cleanup of the previous data fails
-	require.NoError(t, db.db.Close())
-
-	_, pubKey2 := generateRSAKeyPair(t)
-	err = db.SetIDPublicKey(correlationID, secret, pubKey2)
-	require.ErrorContains(t, err, "could not clear stale event data")
 }

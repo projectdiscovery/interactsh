@@ -2,6 +2,7 @@ package storage
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -56,6 +57,14 @@ type CorrelationData struct {
 	sharedSize  int
 	sharedSizes []int
 	sharedHead  uint64
+	// With disk storage each interaction is one record, see sessionRecordKey.
+	// diskKey names the session and is set when its first record is stored.
+	// diskFirst and diskNext bound the live records, and removed marks a dropped
+	// session. dropSession uses them without the Mutex; everything else holds it.
+	diskKey   atomic.Uint64
+	diskFirst atomic.Uint64
+	diskNext  atomic.Uint64
+	removed   atomic.Bool
 	// lastEvictionScan is when the consumers were last checked for staleness.
 	// Guarded by the embedded Mutex.
 	lastEvictionScan time.Time
