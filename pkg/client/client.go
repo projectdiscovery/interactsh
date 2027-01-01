@@ -529,7 +529,7 @@ func (c *Client) StartPolling(duration time.Duration, callback InteractionCallba
 			}
 			select {
 			case <-ticker.C:
-				err := c.getInteractions(callback)
+				err := c.pollUnlessStopped(quitChan, callback)
 				if err != nil {
 					if errkit.Is(err, errAuth) {
 						c.logger.Error().Msgf("Could not authenticate to the server %v", err)
@@ -546,10 +546,9 @@ func (c *Client) StartPolling(duration time.Duration, callback InteractionCallba
 	return nil
 }
 
-// getInteractions returns the interactions from the server.
+// getInteractions returns the interactions from the server. Callers hold c.busy
+// for reading.
 func (c *Client) getInteractions(callback InteractionCallback) error {
-	c.busy.RLock()
-	defer c.busy.RUnlock()
 	callback = c.withNotes(callback)
 
 	builder := &strings.Builder{}
@@ -928,4 +927,20 @@ func drainAndClose(resp *http.Response, cancel context.CancelFunc) {
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 	stop.Stop()
 	_ = resp.Body.Close()
+}
+
+// pollUnlessStopped polls once unless quit is closed by the time it holds the
+// read lock. StopPolling closes quit under the write lock, so a poll that
+// waited for StopPolling does not run after it returns.
+func (c *Client) pollUnlessStopped(quit <-chan struct{}, callback InteractionCallback) error {
+	c.busy.RLock()
+	defer c.busy.RUnlock()
+
+	select {
+	case <-quit:
+		return nil
+	default:
+	}
+
+	return c.getInteractions(callback)
 }
