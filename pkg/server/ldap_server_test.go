@@ -1,6 +1,9 @@
 package server
 
 import (
+	"crypto/tls"
+	"encoding/asn1"
+	"errors"
 	"io"
 	"net"
 	"strings"
@@ -67,6 +70,14 @@ func (l *readyListener) Accept() (net.Conn, error) {
 
 func startTestLDAPServer(t *testing.T) (string, func() int) {
 	t.Helper()
+
+	return startTestLDAPServerTLS(t, nil)
+}
+
+// startTestLDAPServerTLS starts an LDAP server that offers StartTLS with the
+// given configuration.
+func startTestLDAPServerTLS(t *testing.T, tlsConfig *tls.Config) (string, func() int) {
+	t.Helper()
 	store := newTestStorage(t)
 	registerTestKey(t, store, "d82")
 	srv, err := NewLDAPServer(&Options{
@@ -76,6 +87,8 @@ func startTestLDAPServer(t *testing.T) (string, func() int) {
 		Stats:                    &Metrics{},
 	}, false)
 	require.NoError(t, err)
+
+	srv.tlsConfig = tlsConfig
 
 	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -242,4 +255,111 @@ func TestLDAPSearchDeepNestedFilterFailsFast(t *testing.T) {
 			require.Equal(t, 0, stored())
 		})
 	}
+}
+
+// ldapStartTLSRequest is an extended request for the StartTLS operation.
+func ldapStartTLSRequest(msgID byte) []byte {
+	name := berTLV(0x80, []byte("1.3.6.1.4.1.1466.20037"))
+
+	return berTLV(0x30, append([]byte{0x02, 0x01, msgID}, berTLV(0x77, name)...))
+}
+
+// ldapResult returns the result code and diagnostic message of a response
+// that has the LDAPResult layout, which holds for every response used here
+// but the search entry.
+func ldapResult(t *testing.T, packet []byte) (int, string) {
+	t.Helper()
+
+	var message, msgID, protocolOp, resultCode, matchedDN, diag asn1.RawValue
+
+	_, err := asn1.Unmarshal(packet, &message)
+	require.NoError(t, err)
+	rest, err := asn1.Unmarshal(message.Bytes, &msgID)
+	require.NoError(t, err)
+	_, err = asn1.Unmarshal(rest, &protocolOp)
+	require.NoError(t, err)
+	rest, err = asn1.Unmarshal(protocolOp.Bytes, &resultCode)
+	require.NoError(t, err)
+	rest, err = asn1.Unmarshal(rest, &matchedDN)
+	require.NoError(t, err)
+	_, err = asn1.Unmarshal(rest, &diag)
+	require.NoError(t, err)
+	require.Len(t, resultCode.Bytes, 1)
+
+	return int(resultCode.Bytes[0]), string(diag.Bytes)
+}
+
+// dialLDAP connects to the server with a deadline for the whole exchange.
+func dialLDAP(t *testing.T, addr string) net.Conn {
+	t.Helper()
+
+	var dialer net.Dialer
+
+	conn, err := dialer.DialContext(t.Context(), "tcp", addr)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+
+	return conn
+}
+
+// untrustingClientTLS accepts any server certificate.
+func untrustingClientTLS() *tls.Config {
+	return &tls.Config{InsecureSkipVerify: true} //nolint:gosec,exhaustruct,exhaustruct_v5 // self-signed test certificate
+}
+
+// clientHello returns the first flight of a TLS client handshake.
+func clientHello(t *testing.T) []byte {
+	t.Helper()
+
+	client, peer := net.Pipe()
+	defer func() { _ = peer.Close() }()
+
+	go func() { _ = tls.Client(client, untrustingClientTLS()).HandshakeContext(t.Context()) }()
+
+	buf := make([]byte, 16<<10)
+	n, err := peer.Read(buf)
+	require.NoError(t, err)
+
+	_ = client.Close()
+
+	return buf[:n]
+}
+
+var errNoCertificate = errors.New("no certificate available for '10.0.0.5'")
+
+// A failed StartTLS handshake is answered in clear text, so its diagnostic
+// must not carry the error: the TLS library names the local address of the
+// socket in it.
+func TestLDAPStartTLSHandshakeFailureHidesTheError(t *testing.T) {
+	t.Parallel()
+
+	addr, _ := startTestLDAPServerTLS(t, &tls.Config{ //nolint:exhaustruct,exhaustruct_v5 // only the failing hook matters
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return nil, errNoCertificate
+		},
+	})
+	conn := dialLDAP(t, addr)
+
+	_, err := conn.Write(ldapStartTLSRequest(1))
+	require.NoError(t, err)
+
+	code, _ := ldapResult(t, readLDAPBERPacket(t, conn))
+	require.Equal(t, 0, code)
+
+	_, err = conn.Write(clientHello(t))
+	require.NoError(t, err)
+
+	// The TLS alert comes before the LDAP reply.
+	var alert [5]byte
+
+	_, err = io.ReadFull(conn, alert[:])
+	require.NoError(t, err)
+	require.Equal(t, byte(0x15), alert[0])
+	_, err = io.CopyN(io.Discard, conn, int64(alert[3])<<8|int64(alert[4]))
+	require.NoError(t, err)
+
+	code, diagnostic := ldapResult(t, readLDAPBERPacket(t, conn))
+	require.Equal(t, 1, code, "operationsError")
+	require.NotContains(t, diagnostic, "10.0.0.5")
 }
