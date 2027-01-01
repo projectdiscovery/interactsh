@@ -3,7 +3,9 @@ package server
 import (
 	"crypto/tls"
 	"fmt"
+	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -21,6 +23,9 @@ type LDAPServer struct {
 	options    *Options
 	server     *ldap.Server
 	tlsConfig  *tls.Config
+	mu         sync.Mutex
+	listener   net.Listener
+	closed     bool
 }
 
 const (
@@ -72,10 +77,33 @@ func NewLDAPServer(options *Options, withLogger bool) (*LDAPServer, error) {
 
 // ListenAndServe listens on ldap ports for the server.
 func (ldapServer *LDAPServer) ListenAndServe(tlsConfig *tls.Config, ldapAlive chan bool) {
-	ldapAlive <- true
+	ldapServer.mu.Lock()
+	if ldapServer.closed {
+		ldapServer.mu.Unlock()
+		return
+	}
 	ldapServer.tlsConfig = tlsConfig
-	if err := ldapServer.server.ListenAndServe(formatAddress(ldapServer.options.ListenIP, ldapServer.options.LdapPort)); err != nil {
-		gologger.Error().Msgf("Could not serve ldap on port 10389: %s\n", err)
+	ldapServer.mu.Unlock()
+
+	addr := formatAddress(ldapServer.options.ListenIP, ldapServer.options.LdapPort)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		gologger.Error().Msgf("Could not serve ldap on port %d: %s\n", ldapServer.options.LdapPort, err)
+		ldapAlive <- false
+		return
+	}
+	ldapServer.mu.Lock()
+	if ldapServer.closed {
+		ldapServer.mu.Unlock()
+		_ = ln.Close()
+		return
+	}
+	ldapServer.listener = ln
+	ldapServer.mu.Unlock()
+
+	ldapAlive <- true
+	if err := ldapServer.server.Serve(ln); err != nil {
+		gologger.Error().Msgf("Could not serve ldap on port %d: %s\n", ldapServer.options.LdapPort, err)
 		ldapAlive <- false
 	}
 }
@@ -468,7 +496,15 @@ func (ldapServer *LDAPServer) logInteraction(interaction Interaction) {
 }
 
 func (ldapServer *LDAPServer) Close() error {
-	return ldapServer.server.Listener.Close()
+	ldapServer.mu.Lock()
+	ldapServer.closed = true
+	ln := ldapServer.listener
+	ldapServer.listener = nil
+	ldapServer.mu.Unlock()
+	if ln != nil {
+		return ln.Close()
+	}
+	return nil
 }
 
 // localhostCert is a PEM-encoded TLS cert with SAN DNS names
