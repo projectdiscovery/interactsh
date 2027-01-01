@@ -38,6 +38,10 @@ var ErrUploadUnsupported = errors.New("interactsh server does not support file u
 // host files?" needs no change.
 var ErrUploadNotAdvertised = fmt.Errorf("%w: server did not advertise file hosting capabilities", ErrUploadUnsupported)
 
+// errUploadResponse wraps every way the server's upload response can disagree
+// with the request.
+var errUploadResponse = errors.New("invalid upload response")
+
 // defaultMaxUploadFileSize bounds a local file when the server has not told us
 // its limit, so a mistyped -file cannot try to push a huge file over the wire.
 const defaultMaxUploadFileSize = 1 << 20
@@ -45,6 +49,11 @@ const defaultMaxUploadFileSize = 1 << 20
 // uploadNameRe mirrors the server's allowlist, so an unusable name is rejected
 // locally with a clear message instead of as a 400 from the server.
 var uploadNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+// uploadPathRe admits the characters of an upload name and the slash. Anything
+// else, such as @, :, ?, #, a space or a control character, could change the
+// host or the line a URL is printed on.
+var uploadPathRe = regexp.MustCompile(`^/[A-Za-z0-9._/-]+$`)
 
 // UploadedFile describes a file hosted by the interactsh server.
 type UploadedFile struct {
@@ -152,17 +161,63 @@ func (c *Client) UploadFiles(paths []string) ([]UploadedFile, error) {
 		return nil, errkit.Wrap(err, "could not decode upload response")
 	}
 
-	files := make([]UploadedFile, 0, len(response.Files))
-	for _, f := range response.Files {
+	return checkUploadResponse(request, response)
+}
+
+// checkUploadResponse returns the files the server reports, in the order of the
+// request, once it has confirmed that the response lists exactly the requested
+// files and that their paths are safe to append to a payload host.
+func checkUploadResponse(request *types.UploadRequest, response *types.UploadResponse) ([]UploadedFile, error) {
+	if len(response.Files) != len(request.Files) {
+		return nil, fmt.Errorf("%w: server listed %d hosted files, expected %d",
+			errUploadResponse, len(response.Files), len(request.Files))
+	}
+
+	listed := make(map[string]types.UploadedFileResponse, len(response.Files))
+
+	for _, hosted := range response.Files {
+		if _, dup := listed[hosted.Name]; dup {
+			return nil, fmt.Errorf("%w: server listed hosted file %q twice", errUploadResponse, hosted.Name)
+		}
+
+		listed[hosted.Name] = hosted
+	}
+
+	files := make([]UploadedFile, 0, len(request.Files))
+
+	for _, requested := range request.Files {
+		hosted, ok := listed[requested.Name]
+		if !ok {
+			return nil, fmt.Errorf("%w: server did not list the uploaded file %q", errUploadResponse, requested.Name)
+		}
+
+		if !isSafeUploadPath(hosted.HTTPPath, hosted.Name) {
+			return nil, fmt.Errorf("%w: server returned an unsafe http-path %q for %q",
+				errUploadResponse, hosted.HTTPPath, hosted.Name)
+		}
+
+		if !isSafeUploadPath(hosted.FTPPath, hosted.Name) {
+			return nil, fmt.Errorf("%w: server returned an unsafe ftp-path %q for %q",
+				errUploadResponse, hosted.FTPPath, hosted.Name)
+		}
+
 		files = append(files, UploadedFile{
-			Name:     f.Name,
-			Size:     f.Size,
-			SHA256:   f.SHA256,
-			HTTPPath: f.HTTPPath,
-			FTPPath:  f.FTPPath,
+			Name:     hosted.Name,
+			Size:     hosted.Size,
+			SHA256:   hosted.SHA256,
+			HTTPPath: hosted.HTTPPath,
+			FTPPath:  hosted.FTPPath,
 		})
 	}
+
 	return files, nil
+}
+
+// isSafeUploadPath reports whether p is an absolute path to the named file that
+// FileURL and FTPFileURL can append to a host. It leaves the directory layout to
+// the server, so a server that moves its files is not refused.
+func isSafeUploadPath(p, name string) bool {
+	return uploadPathRe.MatchString(p) && strings.HasSuffix(p, "/"+name)
 }
 
 // buildUploadRequest reads and validates the local files before anything is

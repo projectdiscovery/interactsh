@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"testing"
 
@@ -185,6 +186,7 @@ func TestUploadFiles(t *testing.T) {
 				Message: "upload successful",
 				Files: []types.UploadedFileResponse{{
 					Name: "a.dtd", Size: 1, SHA256: "abc", HTTPPath: "/f/a.dtd",
+					FTPPath: "/.interactsh-user-uploads/c6rj61aciaeutn2ae680/a.dtd",
 				}},
 			})
 		})
@@ -333,5 +335,109 @@ func TestIsLoopbackURL(t *testing.T) {
 	}
 	for _, host := range []string{"oast.test", "example.com:8080", "10.0.0.1"} {
 		require.False(t, isLoopbackURL(host), "expected %q not to be loopback", host)
+	}
+}
+
+// hostedEntry is what a server answers for one file.
+func hostedEntry(name string) types.UploadedFileResponse {
+	return types.UploadedFileResponse{
+		Name: name, Size: 1, SHA256: "abc",
+		HTTPPath: "/f/" + name,
+		FTPPath:  "/.interactsh-user-uploads/c6rj61aciaeutn2ae680/" + name,
+	}
+}
+
+// hostedWith changes one path of a hosted entry.
+func hostedWith(name, field, value string) types.UploadedFileResponse {
+	entry := hostedEntry(name)
+	if field == "http-path" {
+		entry.HTTPPath = value
+	} else {
+		entry.FTPPath = value
+	}
+
+	return entry
+}
+
+// uploadAnswering uploads files named names to a server that answers with
+// hosted.
+func uploadAnswering(t *testing.T, names []string, hosted ...types.UploadedFileResponse) ([]UploadedFile, error) {
+	t.Helper()
+
+	caps := &types.Capabilities{Upload: true, UploadMaxFileSize: 1024, UploadMaxFiles: 5, FTP: true}
+	client := newUploadClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(&types.UploadResponse{Message: "upload successful", Files: hosted})
+	}, caps)
+
+	paths := make([]string, 0, len(names))
+	for _, name := range names {
+		paths = append(paths, writeTempFile(t, name, []byte("x")))
+	}
+
+	return client.UploadFiles(paths)
+}
+
+// The upload response is the server's claim about what it hosted. FileURL and
+// FTPFileURL append its paths to the payload host, and the CLI writes the result
+// one URL per line, so the client must hold the response to the request.
+func TestUploadFilesChecksTheResponse(t *testing.T) {
+	t.Parallel()
+
+	first, second := "a.dtd", "b.dtd"
+
+	t.Run("results follow the request order", func(t *testing.T) {
+		t.Parallel()
+
+		files, err := uploadAnswering(t, []string{first, second}, hostedEntry(second), hostedEntry(first))
+		require.NoError(t, err)
+		require.Len(t, files, 2)
+		require.Equal(t, first, files[0].Name)
+		require.Equal(t, second, files[1].Name)
+	})
+
+	type rejection struct {
+		name  string
+		names []string
+		resp  []types.UploadedFileResponse
+		want  string
+	}
+
+	rejected := []rejection{
+		{"no files", []string{first}, nil, "expected 1"},
+		{"extra file", []string{first}, []types.UploadedFileResponse{hostedEntry(first), hostedEntry(second)}, "expected 1"},
+		{"missing file", []string{first, second}, []types.UploadedFileResponse{hostedEntry(first)}, "expected 2"},
+		{"renamed file", []string{first}, []types.UploadedFileResponse{hostedEntry(second)}, `"a.dtd"`},
+		{
+			"file listed twice", []string{first, second},
+			[]types.UploadedFileResponse{hostedEntry(first), hostedEntry(first)}, `"a.dtd" twice`,
+		},
+	}
+
+	// every path that must not reach a URL, with the field that carries it
+	for field, paths := range map[string][]string{
+		"http-path": {
+			"/f/a.dtd\n-K-", "/f/a.dtd\r", "@evil.example/a.dtd", ".evil.example/a.dtd", ":81/f/a.dtd",
+			"/f/a.dtd?x=1", "/f/a.dtd#x", "/f/a .dtd", "/f\\a.dtd", "/f/b.dtd", "/f/xa.dtd", "/f/a.dtd/", "",
+		},
+		"ftp-path": {"/d/a.dtd\n", "@evil.example/a.dtd", "/d/b.dtd", ""},
+	} {
+		for _, p := range paths {
+			rejected = append(rejected, rejection{
+				field + " " + strconv.Quote(p), []string{first}, []types.UploadedFileResponse{hostedWith(first, field, p)}, field,
+			})
+		}
+	}
+
+	for _, reject := range rejected {
+		t.Run("rejects "+reject.name, func(t *testing.T) {
+			t.Parallel()
+
+			files, err := uploadAnswering(t, reject.names, reject.resp...)
+			require.ErrorIs(t, err, errUploadResponse)
+			require.ErrorContains(t, err, reject.want)
+			require.Nil(t, files)
+			require.NotContains(t, err.Error(), "\n", "a server-controlled value must not reach the message unescaped")
+			require.NotContains(t, err.Error(), "\r", "a server-controlled value must not reach the message unescaped")
+		})
 	}
 }
