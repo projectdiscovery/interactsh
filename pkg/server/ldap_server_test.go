@@ -243,3 +243,29 @@ func TestLDAPSearchDeepNestedFilterFailsFast(t *testing.T) {
 		})
 	}
 }
+
+func TestLDAPServerCloseBeforeListenAndServe(t *testing.T) {
+	srv, err := NewLDAPServer(&Options{
+		ListenIP: "127.0.0.1",
+		LdapPort: 0,
+		Stats:    &Metrics{},
+	}, false)
+	require.NoError(t, err)
+
+	require.NotPanics(t, func() {
+		require.NoError(t, srv.Close())
+	})
+
+	alive := make(chan bool, 2)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.ListenAndServe(nil, alive)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("ListenAndServe did not return promptly after Close")
+	}
+}
