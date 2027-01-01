@@ -1,6 +1,8 @@
 package server
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -720,7 +722,16 @@ func (h *HTTPServer) authMiddleware(next http.Handler) http.Handler {
 }
 
 func (h *HTTPServer) checkToken(req *http.Request) bool {
-	return !h.options.Auth || h.options.Auth && h.options.Token == req.Header.Get("Authorization")
+	return !h.options.Auth || tokenEqual(h.options.Token, req.Header.Get("Authorization"))
+}
+
+// tokenEqual reports whether got is exactly want, in time that does not depend
+// on where they differ or on the length of want.
+func tokenEqual(want, got string) bool {
+	wantDigest := sha256.Sum256([]byte(want))
+	gotDigest := sha256.Sum256([]byte(got))
+
+	return subtle.ConstantTimeCompare(wantDigest[:], gotDigest[:]) == 1
 }
 
 // metricsHandler is a handler for /metrics endpoint
