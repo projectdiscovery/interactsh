@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sync"
@@ -256,12 +257,14 @@ func (s *UploadStore) sessionDir(correlationID string) string {
 	return filepath.Join(s.root, relative)
 }
 
-// sessionPath returns a validated path relative to rootFS.
+// sessionPath returns a validated path relative to rootFS. It is slash-separated
+// on every platform because rootFS.FS() rejects any other separator.
 func (s *UploadStore) sessionPath(correlationID string) string {
 	if !s.looksLikeSessionDir(correlationID) {
 		return ""
 	}
-	return filepath.Join(uploadsDirName, correlationID)
+
+	return path.Join(uploadsDirName, correlationID)
 }
 
 // stagedUpload is a file written into its session directory under a temporary
@@ -466,7 +469,12 @@ func (s *UploadStore) removeSessionNow(correlationID string) {
 	if dir == "" {
 		return
 	}
-	freed := s.dirSize(dir)
+	// An unmeasurable directory subtracts nothing; the sweep corrects the
+	// resulting overcount.
+	freed, err := s.dirSize(dir)
+	if err != nil {
+		gologger.Debug().Msgf("Could not measure upload directory for %s: %s\n", correlationID, err)
+	}
 	if err := s.rootFS.RemoveAll(dir); err != nil {
 		gologger.Warning().Msgf("Could not remove upload directory for %s: %s\n", correlationID, err)
 		return
@@ -538,26 +546,50 @@ func (s *UploadStore) sweep() {
 		return
 	}
 
-	var total int64
+	var (
+		total    int64
+		complete = true
+	)
 	for _, entry := range entries {
 		if !entry.IsDir() || !s.looksLikeSessionDir(entry.Name()) {
 			continue
 		}
-		dir := filepath.Join(uploadsDirName, entry.Name())
+
+		dir := path.Join(uploadsDirName, entry.Name())
 		info, err := entry.Info()
 		if err != nil {
+			// Gone since it was listed (deregister runs concurrently): nothing to count.
+			complete = complete && errors.Is(err, fs.ErrNotExist)
+
 			continue
 		}
 		// Directory mtime advances when a file is added or removed, so this is
 		// effectively "time since the last upload". Reads do not touch it.
 		if time.Since(info.ModTime()) > s.ttl {
-			if err := s.rootFS.RemoveAll(dir); err != nil {
-				gologger.Warning().Msgf("Could not sweep upload directory %s: %s\n", dir, err)
-				total += s.dirSize(dir)
+			err := s.rootFS.RemoveAll(dir)
+			if err == nil {
+				continue
 			}
+
+			gologger.Warning().Msgf("Could not sweep upload directory %s: %s\n", dir, err)
+		}
+
+		size, err := s.dirSize(dir)
+		if err != nil {
+			gologger.Warning().Msgf("Could not measure upload directory %s: %s\n", dir, err)
+
+			complete = false
+
 			continue
 		}
-		total += s.dirSize(dir)
+
+		total += size
+	}
+
+	// Storing a total that omits an unmeasured directory would let its bytes
+	// escape the cap, so keep the previous total and retry next sweep.
+	if !complete {
+		return
 	}
 	s.totalBytes.Store(total)
 }
@@ -577,17 +609,36 @@ func (s *UploadStore) purge() {
 	s.totalBytes.Store(0)
 }
 
-// dirSize sums the regular files directly inside dir.
-func (s *UploadStore) dirSize(dir string) int64 {
+// dirSize sums the regular files directly inside dir, a slash-separated path
+// relative to rootFS. It fails if anything cannot be measured, since a partial
+// sum looks like a smaller directory. Something that has vanished is empty, not
+// a failure.
+func (s *UploadStore) dirSize(dir string) (int64, error) {
 	entries, err := fs.ReadDir(s.rootFS.FS(), dir)
 	if err != nil {
-		return 0
+		if errors.Is(err, fs.ErrNotExist) {
+			return 0, nil
+		}
+
+		return 0, errors.Wrapf(err, "could not read %s", dir)
 	}
+
 	var total int64
+
 	for _, entry := range entries {
-		if info, err := entry.Info(); err == nil && info.Mode().IsRegular() {
+		info, err := entry.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+
+		if err != nil {
+			return 0, errors.Wrapf(err, "could not stat %s", entry.Name())
+		}
+
+		if info.Mode().IsRegular() {
 			total += info.Size()
 		}
 	}
-	return total
+
+	return total, nil
 }
