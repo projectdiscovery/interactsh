@@ -33,6 +33,27 @@ func createFakeCert(t *testing.T, dir string, issuer certmagic.Issuer, domain st
 	}
 }
 
+func TestDeleteAdjacentRecords(t *testing.T) {
+	ctx := context.Background()
+	p := NewProvider()
+	const zone = "example.com."
+	keep := libdns.RR{Name: zone, Type: "TXT", Data: "keep"}
+	records := []libdns.Record{
+		libdns.RR{Name: zone, Type: "TXT", Data: "first"},
+		libdns.RR{Name: zone, Type: "TXT", Data: "second"},
+		keep,
+	}
+	_, err := p.AppendRecords(ctx, zone, records)
+	require.NoError(t, err)
+
+	deleted, err := p.DeleteRecords(ctx, zone, records[:2])
+	require.NoError(t, err)
+	require.Len(t, deleted, 2)
+	remaining, err := p.GetRecords(ctx, zone)
+	require.NoError(t, err)
+	require.Equal(t, []libdns.Record{keep}, remaining)
+}
+
 // TestCertAlreadyExists verifies that certAlreadyExists correctly reports
 // presence/absence of the three files certmagic uses to track a certificate.
 func TestCertAlreadyExists(t *testing.T) {
