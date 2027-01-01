@@ -25,13 +25,12 @@ import (
 	"github.com/projectdiscovery/utils/auth/pdcp"
 	"github.com/projectdiscovery/utils/env"
 	fileutil "github.com/projectdiscovery/utils/file"
-	folderutil "github.com/projectdiscovery/utils/folder"
 	updateutils "github.com/projectdiscovery/utils/update"
 )
 
 var (
 	healthcheck           bool
-	defaultConfigLocation = filepath.Join(folderutil.HomeDirOrDefault("."), ".config/interactsh-client/config.yaml")
+	defaultConfigLocation = runner.DefaultConfigPath("interactsh-client") //nolint:gochecknoglobals // existing variable
 )
 
 func main() {
@@ -41,6 +40,8 @@ func main() {
 	cliOptions := &options.CLIClientOptions{}
 
 	flagSet := goflags.NewFlagSet()
+	runner.PrepareConfig(flagSet)
+	fixPDCPPaths(runner.HomeDir())
 	flagSet.SetDescription(`Interactsh client - Go client to generate interactsh payloads and display interaction data.`)
 
 	flagSet.CreateGroup("input", "Input",
@@ -335,6 +336,31 @@ func main() {
 			_ = client.Close()
 		}
 		os.Exit(1)
+	}
+}
+
+// fixPDCPPaths keeps the PDCP credentials out of the working directory. The
+// utils package falls back to the relative ".pdcp" when home is unwritable, so
+// the client would read credentials planted there and save its key into a file
+// someone else created. Without a home both paths are "": nothing is read and
+// saving fails.
+func fixPDCPPaths(home string) {
+	if filepath.IsAbs(pdcp.PDCPDir) {
+		return
+	}
+
+	pdcp.PDCPDir, pdcp.PDCPCredFile = "", ""
+	if home != "" {
+		pdcp.PDCPDir = filepath.Join(home, ".pdcp")
+		pdcp.PDCPCredFile = filepath.Join(pdcp.PDCPDir, "credentials.yaml")
+	}
+
+	// asnmap read the credentials in its init, before main, from the old path.
+	asnmap.PDCPApiKey = ""
+
+	creds, err := (&pdcp.PDCPCredHandler{}).GetCreds()
+	if err == nil {
+		asnmap.PDCPApiKey = creds.APIKey
 	}
 }
 
